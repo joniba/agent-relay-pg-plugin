@@ -64,6 +64,20 @@ test("closing during acquisition stops the program and reports cancellation", as
   await assert.rejects(h.source.getToken("https://example.invalid/.default"), /closed/);
 });
 
+test("overflow bounds retained output while later chunks are drained", async () => {
+  const h = harness();
+  const pending = h.source.getToken("https://example.invalid/.default");
+  const rejected = assert.rejects(pending, /more output than allowed/);
+  const limit = 1_048_576;
+  h.child.stdout.emit("data", "x".repeat(limit));
+  h.child.stdout.emit("data", "overflow");
+  for (let i = 0; i < 8; i++) h.child.stdout.emit("data", "x".repeat(65_536));
+  assert.deepEqual(h.kills, ["SIGTERM"]);
+  h.child.emit("close", null);
+  await rejected;
+  assert.ok(h.lines.includes(`authorization output limit exceeded retained_chars=${limit}`));
+});
+
 test("invalid output and authorization errors never expose returned token or identity data", async () => {
   for (const code of [0, 1]) {
     const h = harness();

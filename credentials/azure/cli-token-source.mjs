@@ -103,11 +103,13 @@ export function createAzureCliTokenSource({
           child.stdout.setEncoding("utf8");
           child.stderr.setEncoding("utf8");
           child.stdout.on("data", chunk => {
-            stdout += chunk;
-            if (stdout.length > 1_048_576 && !overflow) {
+            if (overflow) return;
+            if (stdout.length + chunk.length > 1_048_576) {
               overflow = true;
               stop();
+              return;
             }
+            stdout += chunk;
           });
           child.stderr.on("data", chunk => {
             stderr = (stderr + chunk).slice(-65_536);
@@ -122,6 +124,7 @@ export function createAzureCliTokenSource({
             } else if (cancelled || closed) {
               finish(new Error("Azure authorization was cancelled; its process has stopped"));
             } else if (overflow) {
+              log(`authorization output limit exceeded retained_chars=${stdout.length}`, { level: "warning" });
               finish(new Error("Azure authorization returned more output than allowed"));
             } else if (launchError) {
               finish(new Error(`Azure authorization program could not start (${launchError.code ?? launchError.name})`));
