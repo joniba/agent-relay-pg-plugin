@@ -82,7 +82,7 @@ const VALID_ATTRIBUTES = VALID_ATTRIBUTES_OF();
  * @param {number} [opts.connectionTimeoutMillis] Per-connection acquire timeout so a
  *   blocked/slow connect fails fast instead of hanging boot (default 30000).
  * @param {number} [opts.credentialTimeoutMillis] Separate startup credential deadline
- *   (default 60000), completed before the first connection deadline starts.
+ *   (default 120000), completed before the first connection deadline starts.
  * @param {number} [opts.connectMaxAttempts]    How many times init() retries the
  *   initial connect before giving up (default 3). A deterministic schema-version
  *   error is never retried.
@@ -118,7 +118,7 @@ export function createPostgresTransport({
   machine,
   port = 5432,
   connectionTimeoutMillis = 30000,
-  credentialTimeoutMillis = 60000,
+  credentialTimeoutMillis = 120000,
   connectMaxAttempts = 3,
   connectBackoffsMs = [2000, 4000],
   sleep = defaultSleep,
