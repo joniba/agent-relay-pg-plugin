@@ -177,7 +177,20 @@ test("close safely handles failed-spawn child without pid and destroys inherited
   assert.deepEqual(h3.kills, []);
 });
 
-test("resolveAzureCli ignores quoted empty PATH segments, drive-relative entries, and directories, and trims around quotes", (t) => {
+test("resolveAzureCli rejects relative/quoted-empty/drive-relative PATH entries", () => {
+  assert.throws(
+    () => resolveAzureCli({ PATH: '"" ; \\bin ; relative\\dir' }, "win32"),
+    err => /not found in this session's PATH/.test(err.message) && err.retryable === false,
+  );
+  assert.throws(
+    () => resolveAzureCli({ PATH: '"":relative/dir' }, "linux"),
+    err => /not found in this session's PATH/.test(err.message) && err.retryable === false,
+  );
+});
+
+test("resolveAzureCli skips directories, trims around quotes, and resolves Windows MSI python.exe", {
+  skip: process.platform !== "win32",
+}, (t) => {
   const dir = mkdtempSync(join(tmpdir(), "relay-az-path-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   // Directory named az.cmd and drive-relative \bin must be skipped, not cause EISDIR or hijacking.

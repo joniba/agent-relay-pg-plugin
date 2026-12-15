@@ -154,7 +154,7 @@ export function createPostgresTransport({
   if (!database) throw new Error("postgres transport requires a database");
 
   const POOL_MAX = 4;
-  const prefetchTtlMs = Math.max(connectionTimeoutMillis, 15_000);
+  const prefetchTtlMs = Math.min(Math.max(connectionTimeoutMillis, 15_000), 60_000);
   const staleSecs = staleMs / 1000;
   const leaseSecs = leaseMs / 1000;
   const messageTtlSecs = messageTtlMs / 1000;
@@ -193,7 +193,7 @@ export function createPostgresTransport({
     const now = Date.now();
     prunePrefetchedPasswords(now);
     if (prefetchedPasswords.length === 0) return { hit: false, value: undefined };
-    return { hit: true, value: prefetchedPasswords.shift().value };
+    return { hit: true, value: prefetchedPasswords.pop().value };
   }
 
   function hasAvailableIdleClient() {

@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { accessSync, constants, readFileSync, statSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { posix, win32 } from "node:path";
 
 export const AUTHORIZATION_TIMEOUT_MS = 180_000;
 
@@ -78,6 +78,7 @@ function isRootedPath(entry, platform) {
 
 export function resolveAzureCli(env = process.env, platform = process.platform) {
   const caseInsensitive = platform === "win32";
+  const pathOps = platform === "win32" ? win32 : posix;
   const pathValue = getEnvValue(env, "PATH", caseInsensitive) ?? "";
   const separator = platform === "win32" ? ";" : ":";
   const names = platform === "win32" ? ["az.exe", "az.cmd"] : ["az"];
@@ -87,10 +88,10 @@ export function resolveAzureCli(env = process.env, platform = process.platform) 
     .filter((entry) => entry && isRootedPath(entry, platform));
   for (const directory of directories) {
     for (const name of names) {
-      const command = join(directory, name);
+      const command = pathOps.join(directory, name);
       if (!isUsableExecutable(command, platform)) continue;
       if (platform !== "win32" || name.endsWith(".exe")) return { command, prefix: [] };
-      const python = resolve(dirname(command), "..", "python.exe");
+      const python = pathOps.resolve(pathOps.dirname(command), "..", "python.exe");
       let wrapper;
       try {
         wrapper = readFileSync(command, "utf8");
