@@ -62,8 +62,8 @@ import swap.
 - The token is minted **locally on each machine** through the existing Azure CLI
   login. Automatic fallback to other credential providers is not used. Tokens
   are cached only in memory and never stored or transferred between machines.
-- The authorization program has a 180-second deadline and disables Azure CLI
-  telemetry uploads (`AZURE_CORE_COLLECT_TELEMETRY=false` unless overridden). On
+- The authorization program has a 180-second deadline and always disables Azure CLI
+  telemetry uploads (`AZURE_CORE_COLLECT_TELEMETRY=false`). On
   Windows, the standard MSI launcher's Python program is executed directly rather
   than through a shell. A timed-out request is not considered finished until that
   program has exited.

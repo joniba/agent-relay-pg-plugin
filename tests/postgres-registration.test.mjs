@@ -221,3 +221,45 @@ test("stop() before COMMIT rolls back registration and stop() during COMMIT mark
   assert.equal(offlineBeforeRelease, true);
   assert.ok(!queries2.includes("ROLLBACK"));
 });
+
+test("concurrent deregister() during in-flight register() rolls back and never resurrects online", async () => {
+  const queries = [];
+  const insertStarted = Promise.withResolvers();
+  const finishInsert = Promise.withResolvers();
+  class Pool {
+    on() {}
+    async connect() {
+      return {
+        query: async (sql) => {
+          queries.push(sql);
+          if (sql.includes("SELECT key, value")) return { rows: [{ key: "schema_version", value: "2" }] };
+          if (sql.includes("INSERT INTO agents")) {
+            insertStarted.resolve();
+            await finishInsert.promise;
+          }
+          return { rows: [], rowCount: 1 };
+        },
+        release() {},
+      };
+    }
+    async query(sql) {
+      queries.push(sql);
+      return { rows: [], rowCount: 1 };
+    }
+    async end() {}
+  }
+  const t = createPostgresTransport({
+    host: "test.invalid", user: "test", database: "test",
+    loadPg: async () => ({ default: { Pool } }),
+  });
+  await t.init({ self: { id: "s3", name: "rick" }, credentials: { get: async () => null } });
+  queries.length = 0;
+  const reg = t.register({ id: "s3", name: "rick" });
+  await insertStarted.promise;
+  await t.deregister({ id: "s3", name: "rick" });
+  finishInsert.resolve();
+  await assert.rejects(reg, /stopped during registration/);
+  assert.ok(queries.includes("ROLLBACK"));
+  assert.ok(!queries.includes("COMMIT"));
+  await t.stop();
+});

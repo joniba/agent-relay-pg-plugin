@@ -1,3 +1,4 @@
+import { createServer } from "node:net";
 import { mock, test } from "node:test";
 import assert from "node:assert/strict";
 import { createPostgresTransport } from "../transport/postgres.mjs";
@@ -463,4 +464,122 @@ test("stop() unblocks init() when a conforming credential provider omits close()
   await started.promise;
   await transport.stop();
   await bootRejected;
+});
+
+test("at-capacity pool still reuses returning healthy connection when credential prefetch fails", async () => {
+  let calls = 0;
+  let queries = 0;
+  class BusyHealthyPool {
+    get idleCount() { return 0; }
+    get totalCount() { return 4; }
+    get waitingCount() { return 0; }
+    on() {}
+    async connect() {
+      return {
+        query: async () => ({ rows: [{ key: "schema_version", value: "999" }, { key: "min_reader_version", value: "1" }] }),
+        release() {},
+      };
+    }
+    async query() {
+      queries++;
+      return { rows: [] };
+    }
+    async end() {}
+  }
+  const transport = createPostgresTransport({
+    host: "test.invalid", user: "test", database: "test",
+    loadPg: async () => ({ default: { Pool: BusyHealthyPool } }),
+  });
+  await transport.init({
+    self: { id: "test", name: "test" },
+    credentials: {
+      get: async () => {
+        if (++calls === 1) return "initial-tok";
+        throw new Error("az login required");
+      },
+    },
+  });
+  const agents = await transport.listAgents();
+  assert.deepEqual(agents, []);
+  assert.equal(queries, 1);
+  assert.equal(calls, 2);
+  await transport.stop();
+});
+
+test("real pg driver: stop() aborts pre-handshake stall and checked-out stalled migration without uncaught error", async (t) => {
+  const uncaught = [];
+  const onUncaught = (err) => uncaught.push(err);
+  process.on("uncaughtException", onUncaught);
+  t.after(() => process.off("uncaughtException", onUncaught));
+
+  // Case A: TCP server accepts and stalls before PostgreSQL startup handshake completes.
+  const acceptedA = Promise.withResolvers();
+  const socketsA = new Set();
+  const srvA = createServer((sock) => {
+    socketsA.add(sock);
+    sock.on("close", () => socketsA.delete(sock));
+    acceptedA.resolve();
+  });
+  await new Promise((r) => srvA.listen(0, "127.0.0.1", r));
+  t.after(() => {
+    for (const s of socketsA) s.destroy();
+    srvA.close();
+  });
+
+  const tA = createPostgresTransport({
+    host: "127.0.0.1", port: srvA.address().port, user: "test", database: "test",
+    ssl: false, connectionTimeoutMillis: 15_000, stopTimeoutMs: 500, connectMaxAttempts: 1,
+  });
+  const bootA = tA.init({ self: { id: "a", name: "a" }, credentials: { get: async () => "pw" } });
+  const bootARejected = assert.rejects(bootA, /stopped|terminated/i);
+  await acceptedA.promise;
+  await tA.stop();
+  await bootARejected;
+
+  // Case B: Minimal PG wire stub completes AuthOk + BEGIN, then stalls on pg_advisory_xact_lock.
+  const lockedB = Promise.withResolvers();
+  const socketsB = new Set();
+  const authOkAndReady = Buffer.from([
+    0x52, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, // AuthOk
+    0x5a, 0x00, 0x00, 0x00, 0x05, 0x49,                   // ReadyForQuery ('I')
+  ]);
+  const beginComplete = Buffer.concat([
+    Buffer.from([0x43, 0x00, 0x00, 0x00, 0x0a]), Buffer.from("BEGIN\0"),
+    Buffer.from([0x5a, 0x00, 0x00, 0x00, 0x05, 0x54]),    // ReadyForQuery ('T')
+  ]);
+  const srvB = createServer((sock) => {
+    socketsB.add(sock);
+    sock.on("close", () => socketsB.delete(sock));
+    let started = false;
+    sock.on("data", (chunk) => {
+      if (!started) {
+        started = true;
+        sock.write(authOkAndReady);
+        return;
+      }
+      const text = chunk.toString("utf8");
+      if (text.includes("BEGIN")) {
+        sock.write(beginComplete);
+      } else if (text.includes("pg_advisory_xact_lock")) {
+        lockedB.resolve(); // hold lock forever until client aborts
+      }
+    });
+  });
+  await new Promise((r) => srvB.listen(0, "127.0.0.1", r));
+  t.after(() => {
+    for (const s of socketsB) s.destroy();
+    srvB.close();
+  });
+
+  const tB = createPostgresTransport({
+    host: "127.0.0.1", port: srvB.address().port, user: "test", database: "test",
+    ssl: false, connectionTimeoutMillis: 15_000, stopTimeoutMs: 500, connectMaxAttempts: 1,
+  });
+  const bootB = tB.init({ self: { id: "b", name: "b" }, credentials: { get: async () => "pw" } });
+  const bootBRejected = assert.rejects(bootB, /stopped during initialization/);
+  await lockedB.promise;
+  await tB.stop();
+  await bootBRejected;
+  await new Promise((r) => setTimeout(r, 25));
+  assert.deepEqual(uncaught, []);
 });

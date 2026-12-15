@@ -171,6 +171,8 @@ export function createPostgresTransport({
   /** @type {ReturnType<typeof setTimeout> | null} */
   let sweepTimer = null;
   let draining = false;
+  let drainPromise = null;
+  let migrating = false;
   let stopped = false;
   let stopping = null;
   let deregistered = false;
@@ -182,19 +184,39 @@ export function createPostgresTransport({
   let onRegistered;
   const activeClients = new Set();
   let migrateClient = null;
-  let notifyStopped;
-  const stopSignal = new Promise((resolve) => {
-    notifyStopped = resolve;
-  });
+  const stopWaiters = new Set();
   const STOP_SENTINEL = Symbol("stopped");
+
+  function notifyStopped() {
+    for (const wake of stopWaiters) wake();
+    stopWaiters.clear();
+  }
 
   function abortClient(client) {
     try {
+      // Checked-out / connecting pg clients have no pool idle error listener; attach a
+      // no-op listener before teardown so an asynchronous socket error cannot crash Node.
+      if (
+        typeof client?.listenerCount === "function" &&
+        client.listenerCount("error") === 0 &&
+        typeof client.on === "function"
+      ) {
+        client.on("error", () => {});
+      }
       const stream = client?.connection?.stream;
-      if (stream && typeof stream.destroy === "function") {
-        stream.destroy(new Error("postgres transport stopped"));
-      } else if (typeof client?.end === "function") {
+      if (client?._connecting && stream && typeof stream.destroy === "function") {
+        // While connecting, client.end() sets _ending=true which suppresses pg's
+        // _connectionCallback(error), leaving pool.connect() hung until timeout.
+        if (!stream.destroyed) stream.destroy();
+        return;
+      }
+      if (typeof client?.end === "function") {
         Promise.resolve(client.end()).catch(() => {});
+      }
+      if (stream && typeof stream.destroy === "function" && !stream.destroyed) {
+        // Destroy without an Error argument once client.end() has marked the client
+        // ending so pg rejects active queries cleanly without emitting 'error'.
+        stream.destroy();
       }
     } catch {
       /* best-effort teardown */
@@ -208,13 +230,25 @@ export function createPostgresTransport({
 
   async function acquireCredentials() {
     if (stopped) throw new Error("postgres transport stopped during authorization");
-    const pending = Promise.resolve().then(() => credentials.get());
-    const result = await Promise.race([pending, stopSignal.then(() => STOP_SENTINEL)]);
-    if (result === STOP_SENTINEL || stopped) {
-      pending.catch(() => {});
-      throw new Error("postgres transport stopped during authorization");
+    const pending = Promise.resolve().then(() => {
+      if (stopped) throw new Error("postgres transport stopped during authorization");
+      return credentials.get();
+    });
+    let onStop;
+    const stoppedEarly = new Promise((resolve) => {
+      onStop = () => resolve(STOP_SENTINEL);
+      stopWaiters.add(onStop);
+    });
+    try {
+      const result = await Promise.race([pending, stoppedEarly]);
+      if (result === STOP_SENTINEL || stopped) {
+        pending.catch(() => {});
+        throw new Error("postgres transport stopped during authorization");
+      }
+      return result;
+    } finally {
+      stopWaiters.delete(onStop);
     }
-    return result;
   }
 
   const pollDelayMs = () => Math.min(60_000, pollIntervalMs * 2 ** Math.min(failedPolls, 5));
@@ -246,12 +280,21 @@ export function createPostgresTransport({
 
   // Pre-acquire credentials outside pg's connectionTimeoutMillis whenever the pool
   // has no unreserved idle client, including at capacity where a retired busy client
-  // may be replaced for a queued request.
+  // may be replaced for a queued request. When already at POOL_MAX, a prefetch error
+  // does not block reusing a returning healthy client; if pg actually opens a new
+  // connection, the pool password callback surfaces the error there.
   async function preparePoolCredentials() {
     if (stopped || !credentials || !pool) return;
     const available = hasAvailableIdleClient();
     if (available !== false) return;
-    const value = (await acquireCredentials()) ?? undefined;
+    const atCapacity = pool.totalCount >= POOL_MAX;
+    let value;
+    try {
+      value = (await acquireCredentials()) ?? undefined;
+    } catch (err) {
+      if (atCapacity && !stopped) return;
+      throw err;
+    }
     if (stopped) throw new Error("postgres transport stopped during authorization");
     const now = Date.now();
     prunePrefetchedPasswords(now);
@@ -288,10 +331,13 @@ export function createPostgresTransport({
     const candidates =
       Array.isArray(identity.candidates) && identity.candidates.length ? identity.candidates : null;
     const client = await poolConnect();
+    let inTransaction = false;
     let committed = false;
     let failed = false;
     try {
+      if (stopped || deregistered) throw new Error("postgres transport stopped during registration");
       await client.query("BEGIN");
+      inTransaction = true;
       // Serialize alias acquisition across ALL machines (released at COMMIT).
       await client.query("SELECT pg_advisory_xact_lock($1)", [ALIAS_LOCK_KEY]);
       let name = identity.name;
@@ -319,10 +365,10 @@ export function createPostgresTransport({
                attributes = ${VALID_ATTRIBUTES_OF("agents")} || excluded.attributes`,
         [identity.id, name, machine ?? null, JSON.stringify(plainObject(identity.attributes))],
       );
-      if (stopped) throw new Error("postgres transport stopped during registration");
+      if (stopped || deregistered) throw new Error("postgres transport stopped during registration");
       await client.query("COMMIT");
       committed = true;
-      if (stopped) {
+      if (stopped || deregistered) {
         deregistered = true;
         await client
           .query("UPDATE agents SET online = false WHERE id = $1", [identity.id])
@@ -332,12 +378,12 @@ export function createPostgresTransport({
       if (identity.name !== name) identity.name = name; // publish only the committed identity
     } catch (err) {
       failed = true;
-      if (!committed) await client.query("ROLLBACK").catch(() => {});
+      if (inTransaction && !committed) await client.query("ROLLBACK").catch(() => {});
       throw err;
     } finally {
       client.release(failed || undefined);
     }
-    if (!stopped) {
+    if (!stopped && !deregistered) {
       try {
         const res = onRegistered?.(identity);
         if (res && typeof res.then === "function") {
@@ -467,12 +513,23 @@ export function createPostgresTransport({
           if (stopped) throw new Error("postgres transport stopped during authorization");
           prefetchedPasswords.push({ value: initialValue, expiresAt: Date.now() + prefetchTtlMs });
           log(`postgres: authorization ready elapsed_ms=${Date.now() - authorizationStarted}; starting database timer`);
+          const TrackedClient =
+            typeof pg.Client === "function"
+              ? class extends pg.Client {
+                  constructor(cfg) {
+                    super(cfg);
+                    activeClients.add(this);
+                    this.once("end", () => activeClients.delete(this));
+                  }
+                }
+              : undefined;
           pool = new pg.Pool({
             host,
             user,
             database,
             port,
             ssl,
+            ...(TrackedClient ? { Client: TrackedClient } : {}),
             password: async () => {
               const prefetched = consumePrefetchedPassword();
               if (prefetched.hit) return prefetched.value;
@@ -487,10 +544,15 @@ export function createPostgresTransport({
           pool.on("connect", (client) => activeClients.add(client));
           pool.on("remove", (client) => activeClients.delete(client));
           const connectionStarted = Date.now();
-          await migrate(pool, log, {
-            onClient: (client) => { migrateClient = client; },
-            isStopped: () => stopped,
-          });
+          migrating = true;
+          try {
+            await migrate(pool, log, {
+              onClient: (client) => { migrateClient = client; },
+              isStopped: () => stopped,
+            });
+          } finally {
+            migrating = false;
+          }
           if (stopped) throw new Error("postgres transport stopped during initialization");
           log(`postgres: database connection ready elapsed_ms=${Date.now() - connectionStarted}`);
           return; // connected + schema ready
@@ -499,12 +561,15 @@ export function createPostgresTransport({
           // This attempt failed (unreachable host, bad creds, refuse-newer schema,
           // …) — release the pool so a leaked idle client can't keep the process
           // alive, then decide whether to retry.
-          try {
-            await pool?.end();
-          } catch {
-            /* already ended */
-          }
+          const failedPool = pool;
           pool = null;
+          if (failedPool) {
+            try {
+              await failedPool.end();
+            } catch {
+              /* already ended */
+            }
+          }
           activeClients.clear();
           // Deterministic by TYPE or generic non-retryable seam flag, not by
           // provider-specific error codes or message text.
@@ -541,7 +606,7 @@ export function createPostgresTransport({
       // bounds deregistration and aborts stalled sockets on stop(), letting
       // staleMs age out the row automatically if the update cannot complete.
       deregistered = true;
-      if (!pool) return;
+      if (stopped || !pool) return;
       await pool.query("UPDATE agents SET online = false WHERE id = $1", [identity.id]);
     },
 
@@ -679,11 +744,12 @@ export function createPostgresTransport({
         timer = setTimeout(() => void drain(), pollDelayMs());
         timer.unref?.();
       };
-      const drain = async () => {
+      const drain = () => {
         if (draining || stopped) return;
         draining = true;
-        try {
-          if (stopped) return;
+        drainPromise = (async () => {
+          try {
+            if (stopped) return;
 
           // Heartbeat on its own (slower) cadence, WITHOUT resurrecting a stale
           // row: if we already aged out (e.g. the machine slept and our alias may
@@ -759,8 +825,10 @@ export function createPostgresTransport({
           });
         } finally {
           draining = false;
+          drainPromise = null;
           schedule();
         }
+        })();
       };
 
       schedule();
@@ -782,46 +850,57 @@ export function createPostgresTransport({
           clearTimeout(sweepTimer);
           sweepTimer = null;
         }
+        const deadline = Date.now() + stopTimeoutMs;
+        const remainingMs = () => Math.max(0, deadline - Date.now());
+        async function awaitBounded(promise) {
+          const settled = Promise.resolve(promise).then(() => true, () => true);
+          let t;
+          try {
+            return await Promise.race([
+              settled,
+              new Promise((resolve) => {
+                t = setTimeout(() => resolve(false), remainingMs());
+                t.unref?.();
+              }),
+            ]);
+          } finally {
+            clearTimeout(t);
+          }
+        }
+
+        // Start credential teardown synchronously so subprocess cancellation signals
+        // fire immediately, then unblock any credential waiters and abort any active
+        // migration/handshake clients without waiting on a stalled close().
+        let closePromise;
         let credentialError = null;
         try {
-          await credentials?.close?.();
+          closePromise = Promise.resolve(credentials?.close?.());
         } catch (err) {
           credentialError = err;
+          closePromise = Promise.resolve();
+        }
+        closePromise.catch((err) => { credentialError = err; });
+        notifyStopped();
+        // Claim pool ownership before aborting clients so init()'s catch does not
+        // race to run an unbounded pool.end() ahead of stop()'s bounded teardown.
+        const currentPool = pool;
+        pool = null;
+        if (migrateClient) abortClient(migrateClient);
+        if (migrating) abortActiveClients();
+
+        try {
+          await awaitBounded(closePromise);
         } finally {
-          notifyStopped();
-          if (migrateClient) abortClient(migrateClient);
-          const drainDeadline = Date.now() + stopTimeoutMs;
-          while (draining && Date.now() < drainDeadline) {
-            await new Promise((r) => {
-              const t = setTimeout(r, 5);
-              t.unref?.();
-            });
+          // Wait for an in-flight delivery cycle within the shared stopTimeoutMs budget;
+          // if a query or handler stalls past teardown grace, abort active sockets so
+          // shutdown cannot hang indefinitely.
+          if (drainPromise) {
+            const drained = await awaitBounded(drainPromise);
+            if (!drained) abortActiveClients();
           }
-          if (draining) abortActiveClients();
-          const currentPool = pool;
-          pool = null;
           if (currentPool) {
-            const endPromise = Promise.resolve().then(() => currentPool.end());
-            endPromise.catch(() => {});
-            let endTimer;
-            let timedOut = false;
-            try {
-              await Promise.race([
-                endPromise,
-                new Promise((resolve) => {
-                  endTimer = setTimeout(() => {
-                    timedOut = true;
-                    resolve();
-                  }, stopTimeoutMs);
-                  endTimer.unref?.();
-                }),
-              ]);
-            } catch {
-              /* already ended */
-            } finally {
-              clearTimeout(endTimer);
-            }
-            if (timedOut) abortActiveClients();
+            const ended = await awaitBounded(Promise.resolve().then(() => currentPool.end()));
+            if (!ended) abortActiveClients();
             activeClients.clear();
           }
         }
@@ -884,10 +963,12 @@ export const MIN_READER_SCHEMA = 1;
 export async function migrate(pool, log = () => {}, { onClient, isStopped } = {}) {
   const client = await pool.connect();
   onClient?.(client);
+  let inTransaction = false;
   let failed = false;
   try {
     if (isStopped?.()) throw new Error("postgres transport stopped during initialization");
     await client.query("BEGIN");
+    inTransaction = true;
     await client.query("SELECT pg_advisory_xact_lock($1)", [MIGRATE_LOCK_KEY]);
     await client.query(
       `CREATE TABLE IF NOT EXISTS agent_relay_meta (key text PRIMARY KEY, value text NOT NULL)`,
@@ -982,7 +1063,8 @@ export async function migrate(pool, log = () => {}, { onClient, isStopped } = {}
     await client.query("COMMIT");
   } catch (err) {
     failed = true;
-    await client.query("ROLLBACK").catch(() => {});
+    if (inTransaction && !isStopped?.()) await client.query("ROLLBACK").catch(() => {});
+    if (isStopped?.()) throw new Error("postgres transport stopped during initialization");
     throw err;
   } finally {
     onClient?.(null);

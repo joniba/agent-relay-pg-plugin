@@ -62,13 +62,14 @@ shell, so a timed-out request cannot leave its Python program running.
 
 Authorization has its own 180-second limit and completes before the 30-second database
 connection timer starts — both at startup and when a recycled pool needs a fresh
-connection. Azure CLI telemetry upload subprocesses are disabled in the authorization
-child environment (`AZURE_CORE_COLLECT_TELEMETRY=false` unless overridden), and
+connection. Azure CLI telemetry upload subprocesses are always disabled in the
+authorization child environment (`AZURE_CORE_COLLECT_TELEMETRY=false`), and
 connection lifetimes are jittered across 40–50 minutes so concurrent sessions do not
 renew in lockstep. Concurrent authorization requests share one running program.
 Tokens are reused in memory until five minutes before their reported expiry; they are
-never saved to disk. A timeout stops the program and is not retried during startup.
-Database polling failures are reported and retried with increasing delays, up to one minute.
+never saved to disk. Timeouts and sign-in-required errors fail fast without startup
+retries. Database polling failures are reported and retried with increasing delays, up
+to one minute.
 
 The relay log records authorization starts, program process IDs, elapsed times, shared
 requests, cache hits, connection timing, and polling recovery. It never records token
@@ -232,9 +233,10 @@ or CI database only, not a shared production mesh.)
 If the database can't be reached **at startup**, the transport handles it without a silent fallback to
 the local mesh (that would split your machines onto separate stores without telling you):
 
-- **Transient** failures (offline, not yet `az login`'d) are **retried a few times**; **deterministic**
-  ones (wrong tenant/account, an unsupported newer schema) **fail fast**. Either way, if startup can't
-  complete, the session runs **inactive**.
+- **Transient** failures (temporary network or database blips) are **retried a few times**;
+  **deterministic** ones (missing sign-in / `az login` required, wrong tenant/account,
+  authorization timeout, or an unsupported newer schema) **fail fast**. Either way, if startup
+  can't complete, the session runs **inactive**.
 - Fix the cause — network, Azure login/tenant, or schema compatibility — and **restart**. Or remove the
   plugin folder and restart to return to the local SQLite default.
 - A transient **mid-session** blip is ridden out by the receive poll loop (it resumes on the next poll,

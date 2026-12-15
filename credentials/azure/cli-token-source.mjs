@@ -35,11 +35,6 @@ function getEnvValue(env, name, caseInsensitive) {
   return key ? env[key] : undefined;
 }
 
-function setEnvValue(env, name, value, caseInsensitive) {
-  const key = findEnvKey(env, name, caseInsensitive);
-  env[key ?? name] = value;
-}
-
 function deleteEnvKeys(env, name, caseInsensitive) {
   if (!caseInsensitive) {
     delete env[name];
@@ -51,12 +46,16 @@ function deleteEnvKeys(env, name, caseInsensitive) {
   }
 }
 
+function setEnvValue(env, name, value, caseInsensitive) {
+  deleteEnvKeys(env, name, caseInsensitive);
+  env[name] = value;
+}
+
 function authorizationEnvironment(env, log, platform = process.platform) {
   const caseInsensitive = platform === "win32";
   const childEnv = { ...env };
   // Never spawn a detached Azure CLI telemetry Python process per token request.
-  deleteEnvKeys(childEnv, "AZURE_CORE_COLLECT_TELEMETRY", caseInsensitive);
-  childEnv.AZURE_CORE_COLLECT_TELEMETRY = "false";
+  setEnvValue(childEnv, "AZURE_CORE_COLLECT_TELEMETRY", "false", caseInsensitive);
   const marker = getEnvValue(childEnv, "COPILOT_AGENT_SESSION_ID", caseInsensitive);
   if (/^[\da-f]{2}-[\da-f]{32}-[\da-f]{16}-[\da-f]{2}$/i.test(marker ?? "")) {
     const canonical = getEnvValue(childEnv, "SESSION_ID", caseInsensitive);
