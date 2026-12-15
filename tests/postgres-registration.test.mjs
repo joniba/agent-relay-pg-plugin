@@ -118,3 +118,13 @@ test("a failed re-registration neither changes nor announces the last committed 
   assert.equal(h.self.name, "rick");
   assert.deepEqual(seen, ["rick"]);
 });
+
+test("async onRegistered rejection is contained and never causes an unhandled rejection", async (t) => {
+  const h = harness(t, async () => {
+    throw new Error("async statusline error");
+  });
+  await h.init();
+  await assert.doesNotReject(h.transport.register(h.self));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.self.name, "rick");
+});

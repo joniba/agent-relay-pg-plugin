@@ -275,6 +275,45 @@ test("overlapping queries reserve the single idle client and prefetch outside pg
   await transport.stop();
 });
 
+test("two overlapping queries with two idle clients and pg-pool waitingCount do not prefetch unnecessarily", async () => {
+  const state = { idleCount: 2, totalCount: 2, waitingCount: 0 };
+  let calls = 0;
+  class RealStylePool {
+    get idleCount() { return state.idleCount; }
+    get totalCount() { return state.totalCount; }
+    get waitingCount() { return state.waitingCount; }
+    on() {}
+    async connect() {
+      return {
+        query: async () => ({ rows: [{ key: "schema_version", value: "999" }, { key: "min_reader_version", value: "1" }] }),
+        release() {},
+      };
+    }
+    query() {
+      // Mirrors real pg-pool: increments waitingCount synchronously before nextTick pulse.
+      state.waitingCount++;
+      return new Promise((resolve) => {
+        process.nextTick(() => {
+          state.waitingCount--;
+          resolve({ rows: [] });
+        });
+      });
+    }
+    async end() {}
+  }
+  const transport = createPostgresTransport({
+    host: "test.invalid", user: "test", database: "test",
+    loadPg: async () => ({ default: { Pool: RealStylePool } }),
+  });
+  await transport.init({
+    self: { id: "test", name: "test" },
+    credentials: { get: async () => `tok-${++calls}` },
+  });
+  await Promise.all([transport.listAgents(), transport.listAgents()]);
+  assert.equal(calls, 1, "both queries must use existing idle clients without calling credentials.get()");
+  await transport.stop();
+});
+
 test("stop() during migrate() rejects init() instead of resolving with a null pool", async () => {
   const migrating = Promise.withResolvers();
   const finishMigrate = Promise.withResolvers();

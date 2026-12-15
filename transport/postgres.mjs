@@ -183,13 +183,17 @@ export function createPostgresTransport({
 
   const pollDelayMs = () => Math.min(60_000, pollIntervalMs * 2 ** Math.min(failedPolls, 5));
 
+  function prunePrefetchedPasswords(now = Date.now()) {
+    while (prefetchedPasswords.length > 0 && now > prefetchedPasswords[0].expiresAt) {
+      prefetchedPasswords.shift();
+    }
+  }
+
   function consumePrefetchedPassword() {
     const now = Date.now();
-    while (prefetchedPasswords.length > 0) {
-      const entry = prefetchedPasswords.shift();
-      if (now <= entry.expiresAt) return { hit: true, value: entry.value };
-    }
-    return { hit: false, value: undefined };
+    prunePrefetchedPasswords(now);
+    if (prefetchedPasswords.length === 0) return { hit: false, value: undefined };
+    return { hit: true, value: prefetchedPasswords.shift().value };
   }
 
   function hasAvailableIdleClient() {
@@ -199,8 +203,6 @@ export function createPostgresTransport({
   }
 
   function releaseIdleReservation() {
-    // pg-pool assigns an idle client inside process.nextTick(_pulseQueue), so
-    // releasing on a subsequent tick keeps the reservation until idleCount drops.
     process.nextTick(() => {
       if (reservedIdle > 0) reservedIdle--;
     });
@@ -214,40 +216,33 @@ export function createPostgresTransport({
     if (available !== false || pool.totalCount >= POOL_MAX) return;
     const value = (await credentials.get()) ?? undefined;
     if (stopped) throw new Error("postgres transport stopped during authorization");
-    prefetchedPasswords.push({ value, expiresAt: Date.now() + prefetchTtlMs });
+    const now = Date.now();
+    prunePrefetchedPasswords(now);
+    while (prefetchedPasswords.length >= POOL_MAX) prefetchedPasswords.shift();
+    prefetchedPasswords.push({ value, expiresAt: now + prefetchTtlMs });
   }
 
-  async function poolQuery(sql, params) {
+  async function withPoolCredentials(run) {
+    if (stopped || !pool) throw new Error("postgres transport stopped");
     const available = hasAvailableIdleClient();
     if (available === true) {
-      reservedIdle++;
-      let promise;
-      try {
-        promise = pool.query(sql, params);
-      } finally {
+      const waitingBefore = typeof pool.waitingCount === "number" ? pool.waitingCount : null;
+      const promise = run();
+      // Real pg-pool increments waitingCount synchronously when queueing on an idle
+      // client; only reserve locally when the pool does not track waitingCount itself.
+      if (waitingBefore === null || pool.waitingCount === waitingBefore) {
+        reservedIdle++;
         releaseIdleReservation();
       }
       return promise;
     }
     if (available === false) await preparePoolCredentials();
-    return pool.query(sql, params);
+    if (stopped || !pool) throw new Error("postgres transport stopped");
+    return run();
   }
 
-  async function poolConnect() {
-    const available = hasAvailableIdleClient();
-    if (available === true) {
-      reservedIdle++;
-      let promise;
-      try {
-        promise = pool.connect();
-      } finally {
-        releaseIdleReservation();
-      }
-      return promise;
-    }
-    if (available === false) await preparePoolCredentials();
-    return pool.connect();
-  }
+  const poolQuery = (sql, params) => withPoolCredentials(() => pool.query(sql, params));
+  const poolConnect = () => withPoolCredentials(() => pool.connect());
 
   // ── alias collision resolution (advisory-locked, cross-machine atomic) ──────
   async function register(identity) {
@@ -295,7 +290,12 @@ export function createPostgresTransport({
     }
     if (!stopped) {
       try {
-        onRegistered?.(identity);
+        const res = onRegistered?.(identity);
+        if (res && typeof res.then === "function") {
+          res.catch(() => {
+            log("postgres: registration notification callback failed", { level: "warning" });
+          });
+        }
       } catch {
         log("postgres: registration notification callback failed", { level: "warning" });
       }
@@ -695,6 +695,7 @@ export function createPostgresTransport({
           if (failedPolls) log(`postgres poll recovered after ${failedPolls} failed attempt(s)`);
           failedPolls = 0;
         } catch (error) {
+          if (stopped) return;
           failedPolls++;
           log(`postgres poll failed attempt=${failedPolls} next_retry_ms=${pollDelayMs()} reason=${databaseFailureReason(error)}`, {
             level: "warning",

@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { accessSync, constants, readFileSync, statSync } from "node:fs";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 export const AUTHORIZATION_TIMEOUT_MS = 180_000;
 
@@ -69,6 +69,13 @@ function isUsableExecutable(filePath, platform) {
   }
 }
 
+function isRootedPath(entry, platform) {
+  if (platform === "win32") {
+    return /^[a-zA-Z]:[\\/]/.test(entry) || /^\\\\[^\\]+\\[^\\]+/.test(entry);
+  }
+  return entry.startsWith("/");
+}
+
 export function resolveAzureCli(env = process.env, platform = process.platform) {
   const caseInsensitive = platform === "win32";
   const pathValue = getEnvValue(env, "PATH", caseInsensitive) ?? "";
@@ -76,8 +83,8 @@ export function resolveAzureCli(env = process.env, platform = process.platform) 
   const names = platform === "win32" ? ["az.exe", "az.cmd"] : ["az"];
   const directories = pathValue
     .split(separator)
-    .map((entry) => entry.replace(/^"|"$/g, "").trim())
-    .filter((entry) => entry && isAbsolute(entry));
+    .map((entry) => entry.trim().replace(/^"|"$/g, "").trim())
+    .filter((entry) => entry && isRootedPath(entry, platform));
   for (const directory of directories) {
     for (const name of names) {
       const command = join(directory, name);
@@ -139,9 +146,14 @@ export function createAzureCliTokenSource({
         let deadline = null;
         let killDeadline = null;
         let proc = null;
+        let exited = false;
+        const destroyPipes = () => {
+          proc?.stdout?.destroy?.();
+          proc?.stderr?.destroy?.();
+        };
         const killProc = (signal) => {
           if (!proc || proc.pid == null) return;
-          if (proc.exitCode != null || proc.signalCode != null) return;
+          if (exited || proc.exitCode != null || proc.signalCode != null) return;
           try {
             proc.kill(signal);
           } catch {
@@ -169,6 +181,11 @@ export function createAzureCliTokenSource({
           });
           child = proc;
           const stop = () => {
+            if (exited || proc.exitCode != null || proc.signalCode != null) {
+              clearTimeout(killDeadline);
+              destroyPipes();
+              return;
+            }
             killProc("SIGTERM");
             if (proc.pid == null) return;
             killDeadline ??= setTimeout(() => {
@@ -193,12 +210,12 @@ export function createAzureCliTokenSource({
           });
           proc.on("error", error => { launchError = error; });
           proc.once("exit", () => {
+            exited = true;
             clearTimeout(killDeadline);
             if (timedOut || cancelled || closed || overflow) {
               // Destroy local pipe ends once the owned process has exited so a
               // detached grandchild inheriting stdio cannot block 'close' forever.
-              proc.stdout?.destroy?.();
-              proc.stderr?.destroy?.();
+              destroyPipes();
             }
           });
           proc.once("close", code => {

@@ -163,23 +163,35 @@ test("close safely handles failed-spawn child without pid and destroys inherited
   h.child.emit("exit", null, "SIGTERM");
   await r2;
   assert.equal(destroyed, 2);
+  // Detached grandchild holding pipes after child exits BEFORE timeout: stop() destroys pipes immediately.
+  let destroyedPre = 0;
+  const h3 = harness({ timeoutMs: 25 });
+  h3.child.stdout.destroy = () => { destroyedPre++; };
+  h3.child.stderr.destroy = () => { destroyedPre++; h3.child.emit("close", 0); };
+  const p3 = h3.source.getToken("https://example.invalid/.default");
+  const r3 = assert.rejects(p3, err => err.code === "AGENT_RELAY_AUTH_TIMEOUT" && err.retryable === false);
+  h3.child.exitCode = 0;
+  h3.child.emit("exit", 0, null);
+  await r3;
+  assert.equal(destroyedPre, 2);
+  assert.deepEqual(h3.kills, []);
 });
 
-test("resolveAzureCli ignores quoted empty PATH segments and directories, and marks permanent failures non-retryable", (t) => {
+test("resolveAzureCli ignores quoted empty PATH segments, drive-relative entries, and directories, and trims around quotes", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "relay-az-path-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  // Directory named az.cmd must be skipped, not cause EISDIR.
+  // Directory named az.cmd and drive-relative \bin must be skipped, not cause EISDIR or hijacking.
   mkdirSync(join(dir, "az.cmd"));
   assert.throws(
-    () => resolveAzureCli({ PATH: `"" ;${dir}` }, "win32"),
+    () => resolveAzureCli({ PATH: `"" ; \\bin ; ${dir}` }, "win32"),
     err => /not found in this session's PATH/.test(err.message) && err.retryable === false,
   );
-  // Valid MSI layout resolves directly to parent python.exe.
+  // Valid MSI layout with spaces outside quotes resolves directly to parent python.exe.
   const wbin = join(dir, "cli", "wbin");
   mkdirSync(wbin, { recursive: true });
   writeFileSync(join(dir, "cli", "python.exe"), "");
-  writeFileSync(join(wbin, "az.cmd"), '"%~dp0\\..\\python.exe" -IBm azure.cli %*\r\n');
-  const resolved = resolveAzureCli({ path: `"";"${wbin}"` }, "win32");
+  writeFileSync(join(dir, "cli", "wbin", "az.cmd"), '"%~dp0\\..\\python.exe" -IBm azure.cli %*\r\n');
+  const resolved = resolveAzureCli({ path: `"" ; "${wbin}" ` }, "win32");
   assert.equal(resolved.command, join(dir, "cli", "python.exe"));
   assert.deepEqual(resolved.prefix, ["-IBm", "azure.cli"]);
 });
