@@ -23,8 +23,8 @@ npx --yes github:joniba/agent-relay
 npx --yes github:joniba/agent-relay --add-plugin github:joniba/agent-relay-pg-plugin
 ```
 
-`--add-plugin` git-clones this repo, runs `npm install --omit=dev` for its deps (`pg`,
-`@azure/identity`), and copies the runtime files into
+`--add-plugin` git-clones this repo, runs `npm install --omit=dev` for its `pg` dependency, and
+copies the runtime files into
 `<COPILOT_HOME>/extensions/agent-relay/plugins/agent-relay-pg/`. It does **not** launch Copilot, and
 it does **not** configure the connection — you do that once (below).
 
@@ -104,7 +104,7 @@ It prints the `AGENT_RELAY_PG_HOST` / `_USER` / `_DB` values to put in the `.env
 ### Verify + start
 
 Optionally verify the connection **from a clone** (after creating a `.env` there and running
-`npm install` for the `pg` / `@azure/identity` deps):
+`npm install` for the `pg` dependency):
 
 ```bash
 node scripts/preflight-cross-machine.mjs        # exits 0 on a real connect, else a classified error

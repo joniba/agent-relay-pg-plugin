@@ -1,7 +1,6 @@
 // `pg` is loaded LAZILY inside init() (see below), NOT at module top — so this
 // plugin's `node_modules` is touched only when a session actually opts into the
-// cross-machine Postgres transport. Mirrors how the Azure credential lazily
-// imports @azure/identity.
+// cross-machine Postgres transport.
 //
 // This module is SELF-CONTAINED: it depends only on `pg` and the (duck-typed)
 // Credentials seam passed via ctx.credentials. It imports NOTHING from agent-relay
