@@ -61,7 +61,11 @@ standard MSI Azure CLI Python program runs directly, without an intermediate com
 shell, so a timed-out request cannot leave its Python program running.
 
 Authorization has its own 180-second limit and completes before the 30-second database
-connection timer starts. Concurrent authorization requests share one running program.
+connection timer starts — both at startup and when a recycled pool needs a fresh
+connection. Azure CLI telemetry upload subprocesses are disabled in the authorization
+child environment (`AZURE_CORE_COLLECT_TELEMETRY=false` unless overridden), and
+connection lifetimes are jittered across 40–50 minutes so concurrent sessions do not
+renew in lockstep. Concurrent authorization requests share one running program.
 Tokens are reused in memory until five minutes before their reported expiry; they are
 never saved to disk. A timeout stops the program and is not retried during startup.
 Database polling failures are reported and retried with increasing delays, up to one minute.

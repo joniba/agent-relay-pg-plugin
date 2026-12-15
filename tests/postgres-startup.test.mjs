@@ -44,7 +44,7 @@ test("authorization finishes before a pool is created and the initial password i
   }
 });
 
-test("authorization timeout is terminal rather than starting another acquisition", async () => {
+test("non-retryable authorization failure is terminal without provider-specific error codes", async () => {
   let calls = 0;
   let sleeps = 0;
   const replacement = mock.module("pg", { defaultExport: { Pool: class {
@@ -61,7 +61,7 @@ test("authorization timeout is terminal rather than starting another acquisition
         get: async () => {
           calls++;
           const error = new Error("authorization timed out");
-          error.code = "AGENT_RELAY_AUTH_TIMEOUT";
+          error.retryable = false;
           throw error;
         },
       },
@@ -129,4 +129,92 @@ test("poll failures are logged, delay later attempts, recover, and stop cleanly"
     await transport.stop();
     replacement.restore();
   }
+});
+
+test("mid-session renewal pre-acquires credentials outside pg's timer only when the pool has no idle client", async () => {
+  const order = [];
+  const poolOptions = [];
+  const state = { idleCount: 1, totalCount: 1 };
+  let calls = 0;
+  class FakePool {
+    constructor(opts) { poolOptions.push(opts); }
+    get idleCount() { return state.idleCount; }
+    get totalCount() { return state.totalCount; }
+    on() {}
+    async connect() {
+      await poolOptions[0].password();
+      return {
+        query: async () => ({ rows: [{ key: "schema_version", value: "999" }, { key: "min_reader_version", value: "1" }] }),
+        release() {},
+      };
+    }
+    async query() {
+      order.push("pool.query");
+      if (state.idleCount === 0) {
+        await poolOptions[0].password();
+        state.idleCount = 1;
+        state.totalCount = 1;
+      }
+      return { rows: [] };
+    }
+    async end() {}
+  }
+  const transport = createPostgresTransport({
+    host: "test.invalid", user: "test", database: "test",
+    loadPg: async () => ({ default: { Pool: FakePool } }),
+  });
+  await transport.init({
+    self: { id: "test", name: "test" },
+    credentials: {
+      get: async () => {
+        calls++;
+        order.push(`cred:${calls}`);
+        return `tok-${calls}`;
+      },
+    },
+  });
+  assert.ok(poolOptions[0].maxLifetimeSeconds >= 2400 && poolOptions[0].maxLifetimeSeconds < 3000);
+  // Idle client available -> skips credential prefetch completely.
+  await transport.listAgents();
+  assert.equal(calls, 1);
+  // Connection recycled -> idleCount=0, totalCount=0 -> prefetches BEFORE pool.query, consumed once.
+  state.idleCount = 0;
+  state.totalCount = 0;
+  await transport.listAgents();
+  assert.equal(calls, 2);
+  assert.deepEqual(order, ["cred:1", "pool.query", "cred:2", "pool.query"]);
+  await transport.stop();
+});
+
+test("stop() still ends the pool when credential cleanup rejects and coalesces concurrent stops", async () => {
+  let poolEnded = 0;
+  let closeCalls = 0;
+  class FakePool {
+    on() {}
+    async connect() {
+      return {
+        query: async () => ({ rows: [{ key: "schema_version", value: "999" }, { key: "min_reader_version", value: "1" }] }),
+        release() {},
+      };
+    }
+    async end() { poolEnded++; }
+  }
+  const transport = createPostgresTransport({
+    host: "test.invalid", user: "test", database: "test",
+    loadPg: async () => ({ default: { Pool: FakePool } }),
+  });
+  await transport.init({
+    self: { id: "test", name: "test" },
+    credentials: {
+      get: async () => "tok",
+      close: async () => {
+        closeCalls++;
+        throw new Error("credential cleanup failed");
+      },
+    },
+  });
+  const results = await Promise.allSettled([transport.stop(), transport.stop()]);
+  assert.ok(results.every(r => r.status === "rejected"));
+  assert.equal(closeCalls, 1);
+  assert.equal(poolEnded, 1);
 });

@@ -43,7 +43,10 @@ test("runs the authorization program without a shell and parses authoritative ex
 test("timeout stops the exact program and prevents another request until it exits", async () => {
   const h = harness({ timeoutMs: 10 });
   const pending = h.source.getToken("https://example.invalid/.default");
-  const rejected = assert.rejects(pending, error => error.code === "AGENT_RELAY_AUTH_TIMEOUT");
+  const rejected = assert.rejects(
+    pending,
+    error => error.code === "AGENT_RELAY_AUTH_TIMEOUT" && error.retryable === false,
+  );
   await h.killed;
   assert.deepEqual(h.kills, ["SIGTERM"]);
   await assert.rejects(h.source.getToken("https://example.invalid/.default"), /already running/);
@@ -101,7 +104,23 @@ test("normalizes only legacy trace attribution in the child environment", async 
   const pending = h.source.getToken("https://example.invalid/.default");
   const rejected = assert.rejects(pending, /failed/);
   assert.equal(h.launches[0][2].env.COPILOT_AGENT_SESSION_ID, env.SESSION_ID);
+  assert.equal(h.launches[0][2].env.AZURE_CORE_COLLECT_TELEMETRY, "false");
   assert.notEqual(env.COPILOT_AGENT_SESSION_ID, env.SESSION_ID);
+  assert.equal(env.AZURE_CORE_COLLECT_TELEMETRY, undefined);
   h.child.emit("close", 1);
   await rejected;
+});
+
+test("synchronous launcher errors are sanitized without exposing private paths", async () => {
+  const h = harness({
+    launcher: () => {
+      const error = new Error("EACCES: permission denied, open 'C:\\Users\\private\\az.cmd'");
+      error.code = "EACCES";
+      throw error;
+    },
+  });
+  await assert.rejects(
+    h.source.getToken("https://example.invalid/.default"),
+    error => /could not be prepared \(EACCES\)/.test(error.message) && !error.message.includes("private"),
+  );
 });

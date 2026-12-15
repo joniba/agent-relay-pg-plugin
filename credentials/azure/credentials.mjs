@@ -4,11 +4,15 @@ function authorizationFailureReason(error) {
   const message = String(error?.message ?? "");
   const aad = message.match(/\bAADSTS\d+\b/)?.[0];
   if (aad) return aad;
-  if (error?.code === "AGENT_RELAY_AUTH_TIMEOUT") return "authorization deadline exceeded";
+  if (error?.code === "AGENT_RELAY_AUTH_TIMEOUT" ||
+      (error?.retryable === false && /timeout|timed out|exceeded/i.test(message))) {
+    return "authorization deadline exceeded";
+  }
   if (/cancelled|closed/i.test(message)) return "authorization cancelled";
   if (/expired/i.test(message)) return "authorization expired";
   if (/sign-in|az login/i.test(message)) return "Azure CLI sign-in requires attention";
   if (/not found.*PATH/i.test(message)) return "Azure CLI unavailable in this session";
+  if (/could not be prepared|could not start/i.test(message)) return "Azure CLI launch failed";
   if (/invalid|no valid token|no token/i.test(message)) return "invalid authorization response";
   return "authorization failed";
 }

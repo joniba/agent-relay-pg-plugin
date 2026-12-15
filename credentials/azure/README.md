@@ -33,10 +33,12 @@ import { createAzureEntraCredentials } from "./azure/index.mjs";
 credentials: () => createAzureEntraCredentials({ tenantId: env.AGENT_RELAY_AZURE_TENANT }),
 ```
 
-The transport obtains initial authorization before constructing its connection pool.
-Later connections call `credentials.get()`, which shares an active request or reuses
-an unexpired token until five minutes before expiry. Tokens without a reliable expiry
-are not cached. The provider's optional `close()` cancels its active program.
+The transport obtains initial authorization before constructing its connection pool,
+and pre-acquires credentials outside the database connection timer whenever a recycled
+pool needs a fresh connection. Later connections call `credentials.get()`, which shares
+an active request or reuses an unexpired token until five minutes before expiry. Tokens
+without a reliable expiry are not cached. Non-retryable failures set `retryable = false`
+on the Credentials seam, and the provider's optional `close()` cancels its active program.
 Password auth on the server is disabled; the token + TLS is the security boundary.
 
 ## How to extract later
@@ -60,9 +62,11 @@ import swap.
 - The token is minted **locally on each machine** through the existing Azure CLI
   login. Automatic fallback to other credential providers is not used. Tokens
   are cached only in memory and never stored or transferred between machines.
-- The authorization program has a 180-second deadline. On Windows, the standard
-  MSI launcher's Python program is executed directly rather than through a shell.
-  A timed-out request is not considered finished until that program has exited.
+- The authorization program has a 180-second deadline and disables Azure CLI
+  telemetry uploads (`AZURE_CORE_COLLECT_TELEMETRY=false` unless overridden). On
+  Windows, the standard MSI launcher's Python program is executed directly rather
+  than through a shell. A timed-out request is not considered finished until that
+  program has exited.
 - Diagnostic logs contain elapsed times, process IDs, and classified failures,
   not tokens, command output, or account identifiers.
 

@@ -11,11 +11,14 @@ const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function databaseFailureReason(error) {
   const code = error?.code;
-  if (["ENOTFOUND", "ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "AGENT_RELAY_AUTH_TIMEOUT"].includes(code)) {
+  if (["ENOTFOUND", "ECONNREFUSED", "ECONNRESET", "ETIMEDOUT"].includes(code)) {
     return code;
   }
-  if (typeof code === "string" && /^\d[0-9A-Z]{4}$/.test(code)) return `SQLSTATE ${code}`;
   if (error instanceof SchemaTooNewError) return "database schema is not readable by this version";
+  if (error?.retryable === false && /timeout|timed out|exceeded/i.test(String(error?.message ?? ""))) {
+    return "authorization deadline exceeded";
+  }
+  if (typeof code === "string" && /^\d[0-9A-Z]{4}$/.test(code)) return `SQLSTATE ${code}`;
   if (/timeout|timed out/i.test(String(error?.message ?? ""))) return "database connection timed out";
   return "database operation failed";
 }
@@ -130,6 +133,7 @@ export function createPostgresTransport({
   connectionTimeoutMillis = 30000,
   connectMaxAttempts = 3,
   connectBackoffsMs = [2000, 4000],
+  maxLifetimeSeconds = 2400 + Math.floor(Math.random() * 600),
   sleep = defaultSleep,
   ssl = { rejectUnauthorized: true },
   pollIntervalMs = 3000,
@@ -149,6 +153,8 @@ export function createPostgresTransport({
   if (!user) throw new Error("postgres transport requires a user");
   if (!database) throw new Error("postgres transport requires a database");
 
+  const POOL_MAX = 4;
+  const PREFETCH_TTL_MS = 15_000;
   const staleSecs = staleMs / 1000;
   const leaseSecs = leaseMs / 1000;
   const messageTtlSecs = messageTtlMs / 1000;
@@ -166,11 +172,42 @@ export function createPostgresTransport({
   let sweepTimer = null;
   let draining = false;
   let stopped = false;
+  let stopping = null;
   let deregistered = false;
   let lastHeartbeat = 0;
   let credentials = null;
+  let prefetchedPassword = null;
   let failedPolls = 0;
   let onRegistered;
+
+  function consumePrefetchedPassword() {
+    if (!prefetchedPassword) return { hit: false, value: undefined };
+    const { value, expiresAt } = prefetchedPassword;
+    prefetchedPassword = null;
+    if (Date.now() > expiresAt) return { hit: false, value: undefined };
+    return { hit: true, value };
+  }
+
+  // Pre-acquire credentials outside pg's connectionTimeoutMillis whenever the pool
+  // has no idle client and room to open a new connection (e.g., after maxLifetimeSeconds).
+  async function preparePoolCredentials() {
+    if (stopped || !credentials || !pool) return;
+    if (typeof pool.idleCount !== "number" || typeof pool.totalCount !== "number") return;
+    if (pool.idleCount > 0 || pool.totalCount >= POOL_MAX) return;
+    const value = (await credentials.get()) ?? undefined;
+    if (stopped) throw new Error("postgres transport stopped during authorization");
+    prefetchedPassword = { value, expiresAt: Date.now() + PREFETCH_TTL_MS };
+  }
+
+  async function poolQuery(sql, params) {
+    await preparePoolCredentials();
+    return pool.query(sql, params);
+  }
+
+  async function poolConnect() {
+    await preparePoolCredentials();
+    return pool.connect();
+  }
 
   // ── alias collision resolution (advisory-locked, cross-machine atomic) ──────
   async function register(identity) {
@@ -178,7 +215,7 @@ export function createPostgresTransport({
     deregistered = false; // coming online (clears a prior intentional offline)
     const candidates =
       Array.isArray(identity.candidates) && identity.candidates.length ? identity.candidates : null;
-    const client = await pool.connect();
+    const client = await poolConnect();
     try {
       await client.query("BEGIN");
       // Serialize alias acquisition across ALL machines (released at COMMIT).
@@ -239,7 +276,7 @@ export function createPostgresTransport({
   // waits for the next live session if none is up — acceptable at single-user
   // scale). Exposed on the transport so the integration suite can drive it.
   async function sweep() {
-    const client = await pool.connect();
+    const client = await poolConnect();
     try {
       await client.query("BEGIN");
       // Try-lock (non-blocking): if another session already holds it this window,
@@ -300,6 +337,7 @@ export function createPostgresTransport({
 
   return {
     async init(ctx) {
+      if (stopped) throw new Error("postgres transport stopped before initialization");
       self = ctx.self;
       credentials = ctx.credentials;
       onRegistered = ctx.onRegistered;
@@ -316,6 +354,7 @@ export function createPostgresTransport({
           );
         }
       }
+      if (stopped) throw new Error("postgres transport stopped before initialization");
 
       // Connect-retry lives HERE: the transport owns its own connect resilience
       // (the entry no longer retries). A transient/slow initial connect is retried
@@ -328,8 +367,9 @@ export function createPostgresTransport({
         try {
           const authorizationStarted = Date.now();
           log(`postgres: acquiring authorization before connection attempt=${attempt}`);
-          let initialPassword = await credentials.get();
+          const initialValue = (await credentials.get()) ?? undefined;
           if (stopped) throw new Error("postgres transport stopped during authorization");
+          prefetchedPassword = { value: initialValue, expiresAt: Date.now() + PREFETCH_TTL_MS };
           log(`postgres: authorization ready elapsed_ms=${Date.now() - authorizationStarted}; starting database timer`);
           pool = new pg.Pool({
             host,
@@ -338,15 +378,12 @@ export function createPostgresTransport({
             port,
             ssl,
             password: async () => {
-              if (initialPassword != null) {
-                const password = initialPassword;
-                initialPassword = null;
-                return password;
-              }
+              const prefetched = consumePrefetchedPassword();
+              if (prefetched.hit) return prefetched.value;
               return (await credentials.get()) ?? undefined;
             },
-            max: 4,
-            maxLifetimeSeconds: 2700, // recycle connections before a token would expire
+            max: POOL_MAX,
+            maxLifetimeSeconds, // jittered 40–50 min so concurrent sessions don't renew together
             idleTimeoutMillis: 30000,
             connectionTimeoutMillis,
           });
@@ -356,6 +393,7 @@ export function createPostgresTransport({
           log(`postgres: database connection ready elapsed_ms=${Date.now() - connectionStarted}`);
           return; // connected + schema ready
         } catch (err) {
+          prefetchedPassword = null;
           // This attempt failed (unreachable host, bad creds, refuse-newer schema,
           // …) — release the pool so a leaked idle client can't keep the process
           // alive, then decide whether to retry.
@@ -365,10 +403,10 @@ export function createPostgresTransport({
             /* already ended */
           }
           pool = null;
-          // Deterministic by TYPE, not by message text — a reworded error must not
-          // silently become retryable again.
+          // Deterministic by TYPE or generic non-retryable seam flag, not by
+          // provider-specific error codes or message text.
           const deterministic = err instanceof SchemaTooNewError ||
-            err.code === "AGENT_RELAY_AUTH_TIMEOUT" || stopped;
+            err?.retryable === false || stopped;
           const isFinal = attempt === attempts;
           if (deterministic || isFinal) {
             if (isFinal && !deterministic && attempts > 1) {
@@ -401,7 +439,7 @@ export function createPostgresTransport({
 
     async listAgents() {
       const rows = (
-        await pool.query(
+        await poolQuery(
           `SELECT id, name, device_name, ${VALID_ATTRIBUTES} AS attributes FROM agents
            WHERE online AND last_heartbeat >= now() - make_interval(secs => $1)
            ORDER BY name`,
@@ -466,7 +504,7 @@ export function createPostgresTransport({
       // not. A patch built from a lookup that missed is exactly how one arrives here.
       const removals = Object.keys(attributes).filter((k) => attributes[k] == null);
       const sets = Object.fromEntries(Object.entries(attributes).filter(([, v]) => v != null));
-      const res = await pool.query(
+      const res = await poolQuery(
         `UPDATE agents
             SET attributes = (${VALID_ATTRIBUTES} || $2::jsonb) - $3::text[]
           WHERE id = $1
@@ -493,11 +531,11 @@ export function createPostgresTransport({
       // alias), most-recently-heartbeating wins. `device_name` is carried for
       // diagnostics (logging the target machine of a cross-machine send).
       let recipient = (
-        await pool.query("SELECT id, device_name FROM agents WHERE id = $1", [message.to])
+        await poolQuery("SELECT id, device_name FROM agents WHERE id = $1", [message.to])
       ).rows[0];
       if (!recipient) {
         recipient = (
-          await pool.query(
+          await poolQuery(
             `SELECT id, device_name FROM agents
              WHERE name = $1 AND online AND last_heartbeat >= now() - make_interval(secs => $2)
              ORDER BY last_heartbeat DESC LIMIT 1`,
@@ -510,7 +548,7 @@ export function createPostgresTransport({
         return { accepted: false, error: `no such agent: ${message.to}` };
       }
 
-      await pool.query(
+      await poolQuery(
         `INSERT INTO messages (id, from_name, to_target, recipient_id, body, ts, in_reply_to, meta, status)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending')`,
         [
@@ -546,7 +584,7 @@ export function createPostgresTransport({
           const now = Date.now();
           if (now - lastHeartbeat >= heartbeatIntervalMs) {
             lastHeartbeat = now;
-            const hb = await pool.query(
+            const hb = await poolQuery(
               `UPDATE agents SET last_heartbeat = now()
                WHERE id = $1 AND online AND last_heartbeat >= now() - make_interval(secs => $2)`,
               [self.id, staleSecs],
@@ -558,7 +596,7 @@ export function createPostgresTransport({
           // Claim pending rows atomically (no overlapping/cross-machine double
           // wake) with a short lease, then wake outside the claiming statement.
           const claimed = (
-            await pool.query(
+            await poolQuery(
               `UPDATE messages SET lease_until = now() + make_interval(secs => $3)
                WHERE id IN (
                  SELECT id FROM messages
@@ -584,17 +622,17 @@ export function createPostgresTransport({
             if (stopped) break;
             try {
               if (handled) {
-                await pool.query("DELETE FROM messages WHERE id = $1", [row.id]);
+                await poolQuery("DELETE FROM messages WHERE id = $1", [row.id]);
               } else {
                 const attempts = row.attempts + 1;
                 if (attempts >= maxAttempts) {
-                  await pool.query(
+                  await poolQuery(
                     "UPDATE messages SET status = 'dead', attempts = $1, lease_until = NULL WHERE id = $2",
                     [attempts, row.id],
                   );
                   log(`postgres: message ${row.id} dead-lettered after ${attempts} attempt(s)`);
                 } else {
-                  await pool.query(
+                  await poolQuery(
                     "UPDATE messages SET attempts = $1, lease_until = NULL WHERE id = $2",
                     [attempts, row.id],
                   );
@@ -625,25 +663,37 @@ export function createPostgresTransport({
     sweep,
 
     async stop() {
-      stopped = true;
-      if (timer) {
-        clearTimeout(timer);
-        timer = null;
-      }
-      if (sweepTimer) {
-        clearTimeout(sweepTimer);
-        sweepTimer = null;
-      }
-      await credentials?.close?.();
-      while (draining) await new Promise((r) => setTimeout(r, 5));
-      if (pool) {
-        try {
-          await pool.end();
-        } catch {
-          /* already ended */
+      if (stopping) return stopping;
+      stopping = (async () => {
+        stopped = true;
+        prefetchedPassword = null;
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
         }
-        pool = null;
-      }
+        if (sweepTimer) {
+          clearTimeout(sweepTimer);
+          sweepTimer = null;
+        }
+        let credentialError = null;
+        try {
+          await credentials?.close?.();
+        } catch (err) {
+          credentialError = err;
+        } finally {
+          while (draining) await new Promise((r) => setTimeout(r, 5));
+          if (pool) {
+            try {
+              await pool.end();
+            } catch {
+              /* already ended */
+            }
+            pool = null;
+          }
+        }
+        if (credentialError) throw credentialError;
+      })();
+      return stopping;
     },
   };
 }

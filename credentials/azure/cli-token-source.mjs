@@ -4,12 +4,33 @@ import { delimiter, dirname, join, resolve } from "node:path";
 
 export const AUTHORIZATION_TIMEOUT_MS = 180_000;
 
+const SAFE_ERROR = Symbol("safeAuthorizationError");
+
+function safeError(message, props) {
+  const error = new Error(message);
+  error[SAFE_ERROR] = true;
+  if (props) Object.assign(error, props);
+  return error;
+}
+
+function sanitizeSyncError(error) {
+  if (error && error[SAFE_ERROR]) return error;
+  const code = typeof error?.code === "string" && /^[A-Z0-9_]+$/.test(error.code)
+    ? error.code
+    : (error?.name || "Error");
+  return safeError(`Azure authorization program could not be prepared (${code})`);
+}
+
 function authorizationEnvironment(env, log) {
   const childEnv = { ...env };
+  // Avoid spawning a detached Azure CLI telemetry Python process per token request.
+  if (!childEnv.AZURE_CORE_COLLECT_TELEMETRY) {
+    childEnv.AZURE_CORE_COLLECT_TELEMETRY = "false";
+  }
   const marker = childEnv.COPILOT_AGENT_SESSION_ID;
   if (/^[\da-f]{2}-[\da-f]{32}-[\da-f]{16}-[\da-f]{2}$/i.test(marker ?? "")) {
     if (!/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(childEnv.SESSION_ID ?? "")) {
-      throw new Error("Azure authorization: session attribution cannot be normalized");
+      throw safeError("Azure authorization: session attribution cannot be normalized");
     }
     childEnv.COPILOT_AGENT_SESSION_ID = childEnv.SESSION_ID;
     log("authorization: normalized session attribution");
@@ -26,22 +47,27 @@ export function resolveAzureCli(env = process.env, platform = process.platform) 
       if (!existsSync(command)) continue;
       if (platform !== "win32" || name.endsWith(".exe")) return { command, prefix: [] };
       const python = resolve(dirname(command), "..", "python.exe");
-      const wrapper = readFileSync(command, "utf8");
+      let wrapper;
+      try {
+        wrapper = readFileSync(command, "utf8");
+      } catch (error) {
+        throw sanitizeSyncError(error);
+      }
       if (!existsSync(python) || !wrapper.includes('python.exe" -IBm azure.cli')) {
-        throw new Error("Azure authorization: the installed az.cmd wrapper is unsupported");
+        throw safeError("Azure authorization: the installed az.cmd wrapper is unsupported");
       }
       return { command: python, prefix: ["-IBm", "azure.cli"], installer: true };
     }
   }
-  throw new Error("Azure authorization: Azure CLI was not found in this session's PATH");
+  throw safeError("Azure authorization: Azure CLI was not found in this session's PATH");
 }
 
 function commandFailure(stderr, code) {
   const aad = stderr.match(/\bAADSTS\d+\b/)?.[0];
   const login = /\baz login\b|interaction_required|login required/i.test(stderr);
-  return new Error(
+  return safeError(
     `Azure authorization failed (exit ${code ?? "unknown"}${aad ? `, ${aad}` : ""}` +
-    `${login ? ", Azure CLI sign-in requires attention" : ""})`,
+    `${login ? ", run 'az login' to authenticate" : ""})`,
   );
 }
 
@@ -118,16 +144,17 @@ export function createAzureCliTokenSource({
           child.once("close", code => {
             log(`authorization process exited pid=${child?.pid ?? "unknown"} code=${code ?? "signal"}`);
             if (timedOut) {
-              const error = new Error(`Azure authorization exceeded ${timeoutMs}ms; its process has stopped`);
-              error.code = "AGENT_RELAY_AUTH_TIMEOUT";
-              finish(error);
+              finish(safeError(`Azure authorization exceeded ${timeoutMs}ms; its process has stopped`, {
+                code: "AGENT_RELAY_AUTH_TIMEOUT",
+                retryable: false,
+              }));
             } else if (cancelled || closed) {
-              finish(new Error("Azure authorization was cancelled; its process has stopped"));
+              finish(safeError("Azure authorization was cancelled; its process has stopped"));
             } else if (overflow) {
               log(`authorization output limit exceeded retained_chars=${stdout.length}`, { level: "warning" });
-              finish(new Error("Azure authorization returned more output than allowed"));
+              finish(safeError("Azure authorization returned more output than allowed"));
             } else if (launchError) {
-              finish(new Error(`Azure authorization program could not start (${launchError.code ?? launchError.name})`));
+              finish(safeError(`Azure authorization program could not start (${launchError.code ?? launchError.name})`));
             } else if (code !== 0) {
               finish(commandFailure(stderr, code));
             } else {
@@ -136,11 +163,11 @@ export function createAzureCliTokenSource({
                 const expiresOnTimestamp = Number(result.expires_on) * 1000;
                 if (typeof result.accessToken !== "string" || !result.accessToken ||
                     !Number.isFinite(expiresOnTimestamp) || expiresOnTimestamp <= Date.now()) {
-                  throw new Error("Azure authorization returned no valid token and expiry");
+                  throw safeError("Azure authorization returned no valid token and expiry");
                 }
                 finish(null, { token: result.accessToken, expiresOnTimestamp });
               } catch {
-                finish(new Error("Azure authorization returned invalid token or expiry data"));
+                finish(safeError("Azure authorization returned invalid token or expiry data"));
               }
             }
           });
@@ -154,7 +181,7 @@ export function createAzureCliTokenSource({
             stop();
           };
         } catch (error) {
-          finish(error);
+          finish(sanitizeSyncError(error));
         }
       });
       const request = active;
