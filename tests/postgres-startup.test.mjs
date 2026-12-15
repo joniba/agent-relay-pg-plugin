@@ -218,3 +218,91 @@ test("stop() still ends the pool when credential cleanup rejects and coalesces c
   assert.equal(closeCalls, 1);
   assert.equal(poolEnded, 1);
 });
+
+test("overlapping queries reserve the single idle client and prefetch outside pg's timer for the second", async () => {
+  const order = [];
+  const poolOptions = [];
+  const state = { idleCount: 1, totalCount: 1, waitingCount: 0 };
+  let calls = 0;
+  class FakePool {
+    constructor(opts) { poolOptions.push(opts); }
+    get idleCount() { return state.idleCount; }
+    get totalCount() { return state.totalCount; }
+    get waitingCount() { return state.waitingCount; }
+    on() {}
+    async connect() {
+      await poolOptions[0].password();
+      return {
+        query: async () => ({ rows: [{ key: "schema_version", value: "999" }, { key: "min_reader_version", value: "1" }] }),
+        release() {},
+      };
+    }
+    query() {
+      order.push("pool.query");
+      // Mirror pg-pool: idleCount is NOT decremented synchronously on query().
+      return new Promise((resolve) => {
+        process.nextTick(async () => {
+          if (state.idleCount > 0) {
+            state.idleCount--;
+          } else {
+            state.totalCount++;
+            await poolOptions[0].password();
+          }
+          resolve({ rows: [] });
+        });
+      });
+    }
+    async end() {}
+  }
+  const transport = createPostgresTransport({
+    host: "test.invalid", user: "test", database: "test",
+    loadPg: async () => ({ default: { Pool: FakePool } }),
+  });
+  await transport.init({
+    self: { id: "test", name: "test" },
+    credentials: {
+      get: async () => {
+        calls++;
+        order.push(`cred:${calls}`);
+        return `tok-${calls}`;
+      },
+    },
+  });
+  await Promise.all([transport.listAgents(), transport.listAgents()]);
+  // Query 1 used the idle client; Query 2 saw idle reserved and prefetched BEFORE calling pool.query!
+  assert.equal(calls, 2);
+  assert.deepEqual(order, ["cred:1", "pool.query", "cred:2", "pool.query"]);
+  await transport.stop();
+});
+
+test("stop() during migrate() rejects init() instead of resolving with a null pool", async () => {
+  const migrating = Promise.withResolvers();
+  const finishMigrate = Promise.withResolvers();
+  class FakePool {
+    on() {}
+    async connect() {
+      return {
+        query: async () => {
+          migrating.resolve();
+          await finishMigrate.promise;
+          return { rows: [{ key: "schema_version", value: "999" }, { key: "min_reader_version", value: "1" }] };
+        },
+        release() {},
+      };
+    }
+    async end() {}
+  }
+  const transport = createPostgresTransport({
+    host: "test.invalid", user: "test", database: "test",
+    loadPg: async () => ({ default: { Pool: FakePool } }),
+  });
+  const boot = transport.init({
+    self: { id: "test", name: "test" },
+    credentials: { get: async () => "tok" },
+  });
+  await migrating.promise;
+  const stopping = transport.stop();
+  finishMigrate.resolve();
+  await stopping;
+  await assert.rejects(boot, /stopped during initialization/);
+});

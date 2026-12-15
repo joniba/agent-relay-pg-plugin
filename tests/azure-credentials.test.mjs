@@ -131,3 +131,18 @@ test("authorization failure diagnostics do not contain private exception text", 
   assert.ok(lines.some(line => line.includes("reason=authorization failed")));
   assert.ok(lines.every(line => !/private-user|private-token/.test(line)));
 });
+
+test("null expiresOnTimestamp is treated as uncacheable rather than expired", async () => {
+  let calls = 0;
+  const creds = createAzureEntraCredentials({
+    credential: {
+      async getToken() {
+        calls++;
+        return { token: `tok-${calls}`, expiresOnTimestamp: null };
+      },
+    },
+  });
+  assert.equal(await creds.get(), "tok-1");
+  assert.equal(await creds.get(), "tok-2");
+  assert.equal(calls, 2);
+});

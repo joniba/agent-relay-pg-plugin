@@ -12,6 +12,8 @@ function authorizationFailureReason(error) {
   if (/expired/i.test(message)) return "authorization expired";
   if (/sign-in|az login/i.test(message)) return "Azure CLI sign-in requires attention";
   if (/not found.*PATH/i.test(message)) return "Azure CLI unavailable in this session";
+  if (/wrapper is unsupported/i.test(message)) return "unsupported Azure CLI wrapper";
+  if (/session attribution cannot be normalized/i.test(message)) return "invalid session attribution";
   if (/could not be prepared|could not start/i.test(message)) return "Azure CLI launch failed";
   if (/invalid|no valid token|no token/i.test(message)) return "invalid authorization response";
   return "authorization failed";
@@ -67,7 +69,9 @@ export function createAzureEntraCredentials({
             const result = await source.getToken(scope);
             if (!result?.token) throw new Error("azure-entra credentials: token acquisition returned no token");
             if (closed) throw new Error("Azure authorization provider closed before acquisition finished");
-            const remaining = result.expiresOnTimestamp - clock();
+            const remaining = typeof result.expiresOnTimestamp === "number"
+              ? result.expiresOnTimestamp - clock()
+              : NaN;
             cached = Number.isFinite(remaining) && remaining > 300_000 ? result : null;
             if (Number.isFinite(remaining) && remaining <= 0) {
               throw new Error("Azure authorization returned an expired token");

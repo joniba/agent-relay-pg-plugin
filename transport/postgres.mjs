@@ -154,7 +154,7 @@ export function createPostgresTransport({
   if (!database) throw new Error("postgres transport requires a database");
 
   const POOL_MAX = 4;
-  const PREFETCH_TTL_MS = 15_000;
+  const prefetchTtlMs = Math.max(connectionTimeoutMillis, 15_000);
   const staleSecs = staleMs / 1000;
   const leaseSecs = leaseMs / 1000;
   const messageTtlSecs = messageTtlMs / 1000;
@@ -176,36 +176,76 @@ export function createPostgresTransport({
   let deregistered = false;
   let lastHeartbeat = 0;
   let credentials = null;
-  let prefetchedPassword = null;
+  let prefetchedPasswords = [];
+  let reservedIdle = 0;
   let failedPolls = 0;
   let onRegistered;
 
+  const pollDelayMs = () => Math.min(60_000, pollIntervalMs * 2 ** Math.min(failedPolls, 5));
+
   function consumePrefetchedPassword() {
-    if (!prefetchedPassword) return { hit: false, value: undefined };
-    const { value, expiresAt } = prefetchedPassword;
-    prefetchedPassword = null;
-    if (Date.now() > expiresAt) return { hit: false, value: undefined };
-    return { hit: true, value };
+    const now = Date.now();
+    while (prefetchedPasswords.length > 0) {
+      const entry = prefetchedPasswords.shift();
+      if (now <= entry.expiresAt) return { hit: true, value: entry.value };
+    }
+    return { hit: false, value: undefined };
+  }
+
+  function hasAvailableIdleClient() {
+    if (typeof pool?.idleCount !== "number" || typeof pool?.totalCount !== "number") return null;
+    const waiting = typeof pool.waitingCount === "number" ? pool.waitingCount : 0;
+    return pool.idleCount - waiting - reservedIdle > 0;
+  }
+
+  function releaseIdleReservation() {
+    // pg-pool assigns an idle client inside process.nextTick(_pulseQueue), so
+    // releasing on a subsequent tick keeps the reservation until idleCount drops.
+    process.nextTick(() => {
+      if (reservedIdle > 0) reservedIdle--;
+    });
   }
 
   // Pre-acquire credentials outside pg's connectionTimeoutMillis whenever the pool
-  // has no idle client and room to open a new connection (e.g., after maxLifetimeSeconds).
+  // has no unreserved idle client and room to open a new connection.
   async function preparePoolCredentials() {
     if (stopped || !credentials || !pool) return;
-    if (typeof pool.idleCount !== "number" || typeof pool.totalCount !== "number") return;
-    if (pool.idleCount > 0 || pool.totalCount >= POOL_MAX) return;
+    const available = hasAvailableIdleClient();
+    if (available !== false || pool.totalCount >= POOL_MAX) return;
     const value = (await credentials.get()) ?? undefined;
     if (stopped) throw new Error("postgres transport stopped during authorization");
-    prefetchedPassword = { value, expiresAt: Date.now() + PREFETCH_TTL_MS };
+    prefetchedPasswords.push({ value, expiresAt: Date.now() + prefetchTtlMs });
   }
 
   async function poolQuery(sql, params) {
-    await preparePoolCredentials();
+    const available = hasAvailableIdleClient();
+    if (available === true) {
+      reservedIdle++;
+      let promise;
+      try {
+        promise = pool.query(sql, params);
+      } finally {
+        releaseIdleReservation();
+      }
+      return promise;
+    }
+    if (available === false) await preparePoolCredentials();
     return pool.query(sql, params);
   }
 
   async function poolConnect() {
-    await preparePoolCredentials();
+    const available = hasAvailableIdleClient();
+    if (available === true) {
+      reservedIdle++;
+      let promise;
+      try {
+        promise = pool.connect();
+      } finally {
+        releaseIdleReservation();
+      }
+      return promise;
+    }
+    if (available === false) await preparePoolCredentials();
     return pool.connect();
   }
 
@@ -253,7 +293,13 @@ export function createPostgresTransport({
     } finally {
       client.release();
     }
-    onRegistered?.(identity);
+    if (!stopped) {
+      try {
+        onRegistered?.(identity);
+      } catch {
+        log("postgres: registration notification callback failed", { level: "warning" });
+      }
+    }
   }
 
   function toMessage(row) {
@@ -364,12 +410,13 @@ export function createPostgresTransport({
       // failure the error propagates so the entry marks the relay inactive.
       const attempts = Math.max(1, connectMaxAttempts);
       for (let attempt = 1; attempt <= attempts; attempt++) {
+        if (stopped) throw new Error("postgres transport stopped during initialization");
         try {
           const authorizationStarted = Date.now();
           log(`postgres: acquiring authorization before connection attempt=${attempt}`);
           const initialValue = (await credentials.get()) ?? undefined;
           if (stopped) throw new Error("postgres transport stopped during authorization");
-          prefetchedPassword = { value: initialValue, expiresAt: Date.now() + PREFETCH_TTL_MS };
+          prefetchedPasswords.push({ value: initialValue, expiresAt: Date.now() + prefetchTtlMs });
           log(`postgres: authorization ready elapsed_ms=${Date.now() - authorizationStarted}; starting database timer`);
           pool = new pg.Pool({
             host,
@@ -390,10 +437,11 @@ export function createPostgresTransport({
           pool.on("error", (err) => log(`pg pool error: ${databaseFailureReason(err)}`));
           const connectionStarted = Date.now();
           await migrate(pool, log);
+          if (stopped) throw new Error("postgres transport stopped during initialization");
           log(`postgres: database connection ready elapsed_ms=${Date.now() - connectionStarted}`);
           return; // connected + schema ready
         } catch (err) {
-          prefetchedPassword = null;
+          prefetchedPasswords.length = 0;
           // This attempt failed (unreachable host, bad creds, refuse-newer schema,
           // …) — release the pool so a leaked idle client can't keep the process
           // alive, then decide whether to retry.
@@ -433,6 +481,9 @@ export function createPostgresTransport({
       // Mark offline, do NOT delete: the row stays a known recipient so an
       // exact-id send to an away session is still durable. `deregistered` stops
       // the heartbeat from re-registering (resurrecting) the ended session.
+      // Deliberately uses pool.query directly (bounded by connectionTimeoutMillis)
+      // so terminal shutdown never waits up to 180s for a fresh token; staleMs ages
+      // out the row automatically if the pool has no live connection at exit.
       deregistered = true;
       await pool.query("UPDATE agents SET online = false WHERE id = $1", [identity.id]);
     },
@@ -568,8 +619,7 @@ export function createPostgresTransport({
     startReceiving(onMessage) {
       const schedule = () => {
         if (stopped) return;
-        const delay = Math.min(60_000, pollIntervalMs * 2 ** Math.min(failedPolls, 5));
-        timer = setTimeout(() => void drain(), delay);
+        timer = setTimeout(() => void drain(), pollDelayMs());
         timer.unref?.();
       };
       const drain = async () => {
@@ -646,8 +696,7 @@ export function createPostgresTransport({
           failedPolls = 0;
         } catch (error) {
           failedPolls++;
-          const delay = Math.min(60_000, pollIntervalMs * 2 ** Math.min(failedPolls, 5));
-          log(`postgres poll failed attempt=${failedPolls} next_retry_ms=${delay} reason=${databaseFailureReason(error)}`, {
+          log(`postgres poll failed attempt=${failedPolls} next_retry_ms=${pollDelayMs()} reason=${databaseFailureReason(error)}`, {
             level: "warning",
           });
         } finally {
@@ -666,7 +715,7 @@ export function createPostgresTransport({
       if (stopping) return stopping;
       stopping = (async () => {
         stopped = true;
-        prefetchedPassword = null;
+        prefetchedPasswords.length = 0;
         if (timer) {
           clearTimeout(timer);
           timer = null;

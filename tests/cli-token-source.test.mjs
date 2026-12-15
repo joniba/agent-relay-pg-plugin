@@ -1,7 +1,10 @@
 import { EventEmitter } from "node:events";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createAzureCliTokenSource } from "../credentials/azure/cli-token-source.mjs";
+import { createAzureCliTokenSource, resolveAzureCli } from "../credentials/azure/cli-token-source.mjs";
 
 function harness(options = {}) {
   const child = new EventEmitter();
@@ -123,4 +126,77 @@ test("synchronous launcher errors are sanitized without exposing private paths",
     h.source.getToken("https://example.invalid/.default"),
     error => /could not be prepared \(EACCES\)/.test(error.message) && !error.message.includes("private"),
   );
+});
+
+test("close safely handles failed-spawn child without pid and destroys inherited pipes on exit", async () => {
+  const child = new EventEmitter();
+  child.pid = undefined;
+  child.exitCode = null;
+  child.signalCode = null;
+  child.stdout = new EventEmitter();
+  child.stderr = new EventEmitter();
+  child.stdout.setEncoding = child.stderr.setEncoding = () => {};
+  let killed = 0;
+  child.kill = () => { killed++; throw new Error("kill EINVAL"); };
+  const source = createAzureCliTokenSource({
+    env: {},
+    launcher: () => ({ command: "missing-az", prefix: [] }),
+    spawnProcess: () => child,
+  });
+  const pending = source.getToken("https://example.invalid/.default");
+  const rejected = assert.rejects(pending, /cancelled/);
+  const closing = source.close();
+  assert.equal(killed, 0);
+  child.emit("error", Object.assign(new Error("spawn ENOENT"), { code: "ENOENT" }));
+  child.emit("close", null);
+  await closing;
+  await rejected;
+
+  // Detached grandchild holding pipes after child exits on timeout: destroying pipes unblocks close.
+  let destroyed = 0;
+  const h = harness({ timeoutMs: 10 });
+  h.child.stdout.destroy = () => { destroyed++; };
+  h.child.stderr.destroy = () => { destroyed++; h.child.emit("close", null); };
+  const p2 = h.source.getToken("https://example.invalid/.default");
+  const r2 = assert.rejects(p2, err => err.code === "AGENT_RELAY_AUTH_TIMEOUT" && err.retryable === false);
+  await h.killed;
+  h.child.emit("exit", null, "SIGTERM");
+  await r2;
+  assert.equal(destroyed, 2);
+});
+
+test("resolveAzureCli ignores quoted empty PATH segments and directories, and marks permanent failures non-retryable", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "relay-az-path-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  // Directory named az.cmd must be skipped, not cause EISDIR.
+  mkdirSync(join(dir, "az.cmd"));
+  assert.throws(
+    () => resolveAzureCli({ PATH: `"" ;${dir}` }, "win32"),
+    err => /not found in this session's PATH/.test(err.message) && err.retryable === false,
+  );
+  // Valid MSI layout resolves directly to parent python.exe.
+  const wbin = join(dir, "cli", "wbin");
+  mkdirSync(wbin, { recursive: true });
+  writeFileSync(join(dir, "cli", "python.exe"), "");
+  writeFileSync(join(wbin, "az.cmd"), '"%~dp0\\..\\python.exe" -IBm azure.cli %*\r\n');
+  const resolved = resolveAzureCli({ path: `"";"${wbin}"` }, "win32");
+  assert.equal(resolved.command, join(dir, "cli", "python.exe"));
+  assert.deepEqual(resolved.prefix, ["-IBm", "azure.cli"]);
+});
+
+test("AADSTS50020 marks failure non-retryable and preserves lowercase Windows telemetry override", async () => {
+  const env = { azure_core_collect_telemetry: "true" };
+  const h = harness({ env });
+  const pending = h.source.getToken("https://example.invalid/.default");
+  const rejected = assert.rejects(
+    pending,
+    err => /AADSTS50020/.test(err.message) && err.retryable === false,
+  );
+  if (process.platform === "win32") {
+    assert.equal(h.launches[0][2].env.azure_core_collect_telemetry, "true");
+    assert.equal(h.launches[0][2].env.AZURE_CORE_COLLECT_TELEMETRY, undefined);
+  }
+  h.child.stderr.emit("data", "AADSTS50020: User account does not exist in tenant");
+  h.child.emit("close", 1);
+  await rejected;
 });
