@@ -98,7 +98,9 @@ export function createAzureEntraCredentials({
     close() {
       closed = true;
       cached = null;
-      closing ??= Promise.resolve().then(() => source.close?.());
+      closing ??= (async () => {
+        await source.close?.();
+      })();
       return closing;
     },
   };

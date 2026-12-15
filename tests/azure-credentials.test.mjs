@@ -162,7 +162,9 @@ test("close() prevents queued acquisition before microtask starts and runs sourc
     },
   });
   const pending = creds.get();
-  await Promise.all([creds.close(), creds.close()]);
+  const closing1 = creds.close();
+  assert.equal(closeCalls, 1); // source.close() fires synchronously on first close()
+  await Promise.all([closing1, creds.close()]);
   await assert.rejects(pending, /closed/);
   assert.equal(getCalls, 0);
   assert.equal(closeCalls, 1);

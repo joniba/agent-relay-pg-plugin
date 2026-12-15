@@ -235,15 +235,22 @@ export function createPostgresTransport({
     }
   }
 
+  function computeStopDeadline() {
+    if (stopTimeoutMs == null || stopTimeoutMs === Infinity || stopTimeoutMs < 0) return Infinity;
+    return Date.now() + (Number.isFinite(stopTimeoutMs) ? stopTimeoutMs : 0);
+  }
+
   async function awaitWithDeadline(promise, deadline) {
     const settled = Promise.resolve(promise).then(() => true, () => true);
+    if (deadline === Infinity) return settled;
     let t;
     try {
       return await Promise.race([
         settled,
         new Promise((resolve) => {
+          // Keep referenced while awaited (cleared in finally) so a stalled promise
+          // with no other handles cannot let Node exit before teardown advances.
           t = setTimeout(() => resolve(false), Math.max(0, deadline - Date.now()));
-          t.unref?.();
         }),
       ]);
     } finally {
@@ -322,14 +329,22 @@ export function createPostgresTransport({
   // does not block reusing a returning healthy client; if pg actually opens a new
   // connection, the pool password callback surfaces the error there.
   async function preparePoolCredentials() {
-    if (stopped || !credentials || !pool) return;
+    if (stopped || !credentials || !pool) return false;
     const available = hasAvailableIdleClient();
-    if (available !== false) return;
+    if (available !== false) return false;
     let value;
     try {
       value = (await acquireCredentials()) ?? undefined;
     } catch (err) {
-      if (!stopped && pool && (pool.totalCount >= POOL_MAX || pool.idleCount > 0)) return;
+      if (!stopped && pool) {
+        if (pool.totalCount >= POOL_MAX) return false;
+        if (hasAvailableIdleClient() === true) {
+          // Reserve synchronously in catch so concurrent failing waiters cannot
+          // both claim the same returning idle client before run() executes.
+          reservedIdle++;
+          return true;
+        }
+      }
       throw err;
     }
     if (stopped) throw new Error("postgres transport stopped during authorization");
@@ -337,24 +352,45 @@ export function createPostgresTransport({
     prunePrefetchedPasswords(now);
     while (prefetchedPasswords.length >= POOL_MAX) prefetchedPasswords.shift();
     prefetchedPasswords.push({ value, expiresAt: now + prefetchTtlMs });
+    return false;
+  }
+
+  function runWithIdleReservation(run, preReserved = false) {
+    const waitingBefore = typeof pool.waitingCount === "number" ? pool.waitingCount : null;
+    let promise;
+    try {
+      promise = run();
+    } catch (err) {
+      if (preReserved && reservedIdle > 0) reservedIdle--;
+      throw err;
+    }
+    // Real pg-pool increments waitingCount synchronously when queueing on an idle
+    // client; only keep the local reservation when waitingCount did not advance.
+    const poolTracked = waitingBefore !== null && pool.waitingCount > waitingBefore;
+    if (preReserved) {
+      if (poolTracked) {
+        if (reservedIdle > 0) reservedIdle--;
+      } else {
+        releaseIdleReservation();
+      }
+    } else if (!poolTracked) {
+      reservedIdle++;
+      releaseIdleReservation();
+    }
+    return promise;
   }
 
   async function withPoolCredentials(run) {
     if (stopped || !pool) throw new Error("postgres transport stopped");
     const available = hasAvailableIdleClient();
-    if (available === true) {
-      const waitingBefore = typeof pool.waitingCount === "number" ? pool.waitingCount : null;
-      const promise = run();
-      // Real pg-pool increments waitingCount synchronously when queueing on an idle
-      // client; only reserve locally when the pool does not track waitingCount itself.
-      if (waitingBefore === null || pool.waitingCount === waitingBefore) {
-        reservedIdle++;
-        releaseIdleReservation();
-      }
-      return promise;
+    if (available === true) return runWithIdleReservation(run);
+    let reuseIdle = false;
+    if (available === false) reuseIdle = await preparePoolCredentials();
+    if (stopped || !pool) {
+      if (reuseIdle && reservedIdle > 0) reservedIdle--;
+      throw new Error("postgres transport stopped");
     }
-    if (available === false) await preparePoolCredentials();
-    if (stopped || !pool) throw new Error("postgres transport stopped");
+    if (reuseIdle) return runWithIdleReservation(run, true);
     return run();
   }
 
@@ -601,7 +637,7 @@ export function createPostgresTransport({
           const failedPool = pool;
           pool = null;
           if (failedPool) {
-            await endPoolBounded(failedPool, Date.now() + stopTimeoutMs);
+            await endPoolBounded(failedPool, computeStopDeadline());
           }
           // Deterministic by TYPE or generic non-retryable seam flag, not by
           // provider-specific error codes or message text.
@@ -882,7 +918,7 @@ export function createPostgresTransport({
           clearTimeout(sweepTimer);
           sweepTimer = null;
         }
-        const deadline = Date.now() + stopTimeoutMs;
+        const deadline = computeStopDeadline();
 
         // Start credential teardown synchronously so subprocess cancellation signals
         // fire immediately, then unblock any credential waiters and abort any active
