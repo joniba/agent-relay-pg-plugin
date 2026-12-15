@@ -40,13 +40,23 @@ function setEnvValue(env, name, value, caseInsensitive) {
   env[key ?? name] = value;
 }
 
+function deleteEnvKeys(env, name, caseInsensitive) {
+  if (!caseInsensitive) {
+    delete env[name];
+    return;
+  }
+  const target = name.toUpperCase();
+  for (const key of Object.keys(env)) {
+    if (key.toUpperCase() === target) delete env[key];
+  }
+}
+
 function authorizationEnvironment(env, log, platform = process.platform) {
   const caseInsensitive = platform === "win32";
   const childEnv = { ...env };
-  // Avoid spawning a detached Azure CLI telemetry Python process per token request.
-  if (!getEnvValue(childEnv, "AZURE_CORE_COLLECT_TELEMETRY", caseInsensitive)) {
-    setEnvValue(childEnv, "AZURE_CORE_COLLECT_TELEMETRY", "false", caseInsensitive);
-  }
+  // Never spawn a detached Azure CLI telemetry Python process per token request.
+  deleteEnvKeys(childEnv, "AZURE_CORE_COLLECT_TELEMETRY", caseInsensitive);
+  childEnv.AZURE_CORE_COLLECT_TELEMETRY = "false";
   const marker = getEnvValue(childEnv, "COPILOT_AGENT_SESSION_ID", caseInsensitive);
   if (/^[\da-f]{2}-[\da-f]{32}-[\da-f]{16}-[\da-f]{2}$/i.test(marker ?? "")) {
     const canonical = getEnvValue(childEnv, "SESSION_ID", caseInsensitive);
@@ -110,7 +120,7 @@ export function resolveAzureCli(env = process.env, platform = process.platform) 
 function commandFailure(stderr, code) {
   const aad = stderr.match(/\bAADSTS\d+\b/)?.[0];
   const login = /\baz login\b|interaction_required|login required/i.test(stderr);
-  const props = aad === "AADSTS50020" ? { retryable: false } : undefined;
+  const props = aad === "AADSTS50020" || login ? { retryable: false } : undefined;
   return safeError(
     `Azure authorization failed (exit ${code ?? "unknown"}${aad ? `, ${aad}` : ""}` +
     `${login ? ", run 'az login' to authenticate" : ""})`,

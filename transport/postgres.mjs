@@ -146,6 +146,7 @@ export function createPostgresTransport({
   agentRetentionMs = 604_800_000,
   log = () => {},
   loadPg = () => import("pg"),
+  stopTimeoutMs = 5_000,
   debug = false,
 } = {}) {
   if (!host) throw new Error("postgres transport requires a host");
@@ -179,6 +180,42 @@ export function createPostgresTransport({
   let reservedIdle = 0;
   let failedPolls = 0;
   let onRegistered;
+  const activeClients = new Set();
+  let migrateClient = null;
+  let notifyStopped;
+  const stopSignal = new Promise((resolve) => {
+    notifyStopped = resolve;
+  });
+  const STOP_SENTINEL = Symbol("stopped");
+
+  function abortClient(client) {
+    try {
+      const stream = client?.connection?.stream;
+      if (stream && typeof stream.destroy === "function") {
+        stream.destroy(new Error("postgres transport stopped"));
+      } else if (typeof client?.end === "function") {
+        Promise.resolve(client.end()).catch(() => {});
+      }
+    } catch {
+      /* best-effort teardown */
+    }
+  }
+
+  function abortActiveClients() {
+    if (migrateClient) abortClient(migrateClient);
+    for (const client of activeClients) abortClient(client);
+  }
+
+  async function acquireCredentials() {
+    if (stopped) throw new Error("postgres transport stopped during authorization");
+    const pending = Promise.resolve().then(() => credentials.get());
+    const result = await Promise.race([pending, stopSignal.then(() => STOP_SENTINEL)]);
+    if (result === STOP_SENTINEL || stopped) {
+      pending.catch(() => {});
+      throw new Error("postgres transport stopped during authorization");
+    }
+    return result;
+  }
 
   const pollDelayMs = () => Math.min(60_000, pollIntervalMs * 2 ** Math.min(failedPolls, 5));
 
@@ -208,12 +245,13 @@ export function createPostgresTransport({
   }
 
   // Pre-acquire credentials outside pg's connectionTimeoutMillis whenever the pool
-  // has no unreserved idle client and room to open a new connection.
+  // has no unreserved idle client, including at capacity where a retired busy client
+  // may be replaced for a queued request.
   async function preparePoolCredentials() {
     if (stopped || !credentials || !pool) return;
     const available = hasAvailableIdleClient();
-    if (available !== false || pool.totalCount >= POOL_MAX) return;
-    const value = (await credentials.get()) ?? undefined;
+    if (available !== false) return;
+    const value = (await acquireCredentials()) ?? undefined;
     if (stopped) throw new Error("postgres transport stopped during authorization");
     const now = Date.now();
     prunePrefetchedPasswords(now);
@@ -250,6 +288,8 @@ export function createPostgresTransport({
     const candidates =
       Array.isArray(identity.candidates) && identity.candidates.length ? identity.candidates : null;
     const client = await poolConnect();
+    let committed = false;
+    let failed = false;
     try {
       await client.query("BEGIN");
       // Serialize alias acquisition across ALL machines (released at COMMIT).
@@ -279,13 +319,23 @@ export function createPostgresTransport({
                attributes = ${VALID_ATTRIBUTES_OF("agents")} || excluded.attributes`,
         [identity.id, name, machine ?? null, JSON.stringify(plainObject(identity.attributes))],
       );
+      if (stopped) throw new Error("postgres transport stopped during registration");
       await client.query("COMMIT");
-      identity.name = name; // publish only the committed identity
+      committed = true;
+      if (stopped) {
+        deregistered = true;
+        await client
+          .query("UPDATE agents SET online = false WHERE id = $1", [identity.id])
+          .catch(() => {});
+        throw new Error("postgres transport stopped during registration");
+      }
+      if (identity.name !== name) identity.name = name; // publish only the committed identity
     } catch (err) {
-      await client.query("ROLLBACK").catch(() => {});
+      failed = true;
+      if (!committed) await client.query("ROLLBACK").catch(() => {});
       throw err;
     } finally {
-      client.release();
+      client.release(failed || undefined);
     }
     if (!stopped) {
       try {
@@ -413,7 +463,7 @@ export function createPostgresTransport({
         try {
           const authorizationStarted = Date.now();
           log(`postgres: acquiring authorization before connection attempt=${attempt}`);
-          const initialValue = (await credentials.get()) ?? undefined;
+          const initialValue = (await acquireCredentials()) ?? undefined;
           if (stopped) throw new Error("postgres transport stopped during authorization");
           prefetchedPasswords.push({ value: initialValue, expiresAt: Date.now() + prefetchTtlMs });
           log(`postgres: authorization ready elapsed_ms=${Date.now() - authorizationStarted}; starting database timer`);
@@ -426,7 +476,7 @@ export function createPostgresTransport({
             password: async () => {
               const prefetched = consumePrefetchedPassword();
               if (prefetched.hit) return prefetched.value;
-              return (await credentials.get()) ?? undefined;
+              return (await acquireCredentials()) ?? undefined;
             },
             max: POOL_MAX,
             maxLifetimeSeconds, // jittered 40–50 min so concurrent sessions don't renew together
@@ -434,8 +484,13 @@ export function createPostgresTransport({
             connectionTimeoutMillis,
           });
           pool.on("error", (err) => log(`pg pool error: ${databaseFailureReason(err)}`));
+          pool.on("connect", (client) => activeClients.add(client));
+          pool.on("remove", (client) => activeClients.delete(client));
           const connectionStarted = Date.now();
-          await migrate(pool, log);
+          await migrate(pool, log, {
+            onClient: (client) => { migrateClient = client; },
+            isStopped: () => stopped,
+          });
           if (stopped) throw new Error("postgres transport stopped during initialization");
           log(`postgres: database connection ready elapsed_ms=${Date.now() - connectionStarted}`);
           return; // connected + schema ready
@@ -450,6 +505,7 @@ export function createPostgresTransport({
             /* already ended */
           }
           pool = null;
+          activeClients.clear();
           // Deterministic by TYPE or generic non-retryable seam flag, not by
           // provider-specific error codes or message text.
           const deterministic = err instanceof SchemaTooNewError ||
@@ -480,10 +536,12 @@ export function createPostgresTransport({
       // Mark offline, do NOT delete: the row stays a known recipient so an
       // exact-id send to an away session is still durable. `deregistered` stops
       // the heartbeat from re-registering (resurrecting) the ended session.
-      // Deliberately uses pool.query directly (bounded by connectionTimeoutMillis)
-      // so terminal shutdown never waits up to 180s for a fresh token; staleMs ages
-      // out the row automatically if the pool has no live connection at exit.
+      // Deliberately uses pool.query directly without pre-fetching a fresh token
+      // so terminal shutdown never waits up to 180s for authorization; teardown
+      // bounds deregistration and aborts stalled sockets on stop(), letting
+      // staleMs age out the row automatically if the update cannot complete.
       deregistered = true;
+      if (!pool) return;
       await pool.query("UPDATE agents SET online = false WHERE id = $1", [identity.id]);
     },
 
@@ -730,14 +788,41 @@ export function createPostgresTransport({
         } catch (err) {
           credentialError = err;
         } finally {
-          while (draining) await new Promise((r) => setTimeout(r, 5));
-          if (pool) {
+          notifyStopped();
+          if (migrateClient) abortClient(migrateClient);
+          const drainDeadline = Date.now() + stopTimeoutMs;
+          while (draining && Date.now() < drainDeadline) {
+            await new Promise((r) => {
+              const t = setTimeout(r, 5);
+              t.unref?.();
+            });
+          }
+          if (draining) abortActiveClients();
+          const currentPool = pool;
+          pool = null;
+          if (currentPool) {
+            const endPromise = Promise.resolve().then(() => currentPool.end());
+            endPromise.catch(() => {});
+            let endTimer;
+            let timedOut = false;
             try {
-              await pool.end();
+              await Promise.race([
+                endPromise,
+                new Promise((resolve) => {
+                  endTimer = setTimeout(() => {
+                    timedOut = true;
+                    resolve();
+                  }, stopTimeoutMs);
+                  endTimer.unref?.();
+                }),
+              ]);
             } catch {
               /* already ended */
+            } finally {
+              clearTimeout(endTimer);
             }
-            pool = null;
+            if (timedOut) abortActiveClients();
+            activeClients.clear();
           }
         }
         if (credentialError) throw credentialError;
@@ -796,9 +881,12 @@ export const MIN_READER_SCHEMA = 1;
  * @param {import('pg').Pool} pool
  * @param {Logger} log
  */
-export async function migrate(pool, log = () => {}) {
+export async function migrate(pool, log = () => {}, { onClient, isStopped } = {}) {
   const client = await pool.connect();
+  onClient?.(client);
+  let failed = false;
   try {
+    if (isStopped?.()) throw new Error("postgres transport stopped during initialization");
     await client.query("BEGIN");
     await client.query("SELECT pg_advisory_xact_lock($1)", [MIGRATE_LOCK_KEY]);
     await client.query(
@@ -893,9 +981,11 @@ export async function migrate(pool, log = () => {}) {
     );
     await client.query("COMMIT");
   } catch (err) {
+    failed = true;
     await client.query("ROLLBACK").catch(() => {});
     throw err;
   } finally {
-    client.release();
+    onClient?.(null);
+    client.release(failed || undefined);
   }
 }
