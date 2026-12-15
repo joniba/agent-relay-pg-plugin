@@ -21,6 +21,13 @@ test("not signed in → NO_AUTH", () => {
   assert.equal(classify(err, env).code, EXIT.NO_AUTH);
 });
 
+test("sanitized CLI sign-in failure preserves NO_AUTH while AADSTS50020 stays AUTH_REJECTED", () => {
+  const signIn = new Error("Azure authorization failed (exit 1, run 'az login' to authenticate)");
+  assert.equal(classify(signIn, env).code, EXIT.NO_AUTH);
+  const wrongTenant = new Error("Azure authorization failed (exit 1, AADSTS50020, run 'az login' to authenticate)");
+  assert.equal(classify(wrongTenant, env).code, EXIT.AUTH_REJECTED);
+});
+
 test("incomplete config (missing host) → ENV_INCOMPLETE", () => {
   assert.equal(classify(new Error("postgres transport requires a host"), env).code, EXIT.ENV_INCOMPLETE);
 });

@@ -30,10 +30,9 @@
     "cross-machine"
   ],
   "scripts": {
-    "test": "node --test"
+    "test": "node --experimental-test-module-mocks --test"
   },
   "dependencies": {
-    "pg": "^8.21.0",
-    "@azure/identity": "^4.5.0"
+    "pg": "^8.21.0"
   }
 }
