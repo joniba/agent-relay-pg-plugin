@@ -224,8 +224,46 @@ export function createPostgresTransport({
   }
 
   function abortActiveClients() {
-    if (migrateClient) abortClient(migrateClient);
-    for (const client of activeClients) abortClient(client);
+    const targets = new Set(activeClients);
+    if (migrateClient) targets.add(migrateClient);
+    for (const client of targets) abortClient(client);
+  }
+
+  function abortConnectingClients() {
+    for (const client of activeClients) {
+      if (client?._connecting) abortClient(client);
+    }
+  }
+
+  async function awaitWithDeadline(promise, deadline) {
+    const settled = Promise.resolve(promise).then(() => true, () => true);
+    let t;
+    try {
+      return await Promise.race([
+        settled,
+        new Promise((resolve) => {
+          t = setTimeout(() => resolve(false), Math.max(0, deadline - Date.now()));
+          t.unref?.();
+        }),
+      ]);
+    } finally {
+      clearTimeout(t);
+    }
+  }
+
+  async function endPoolBounded(targetPool, deadline) {
+    if (!targetPool) return;
+    const ended = await awaitWithDeadline(Promise.resolve().then(() => targetPool.end()), deadline);
+    if (!ended) {
+      abortActiveClients();
+    } else {
+      for (const client of activeClients) {
+        if (!client?._ended && client?.connection?.stream && !client.connection.stream.destroyed) {
+          abortClient(client);
+        }
+      }
+    }
+    activeClients.clear();
   }
 
   async function acquireCredentials() {
@@ -287,12 +325,11 @@ export function createPostgresTransport({
     if (stopped || !credentials || !pool) return;
     const available = hasAvailableIdleClient();
     if (available !== false) return;
-    const atCapacity = pool.totalCount >= POOL_MAX;
     let value;
     try {
       value = (await acquireCredentials()) ?? undefined;
     } catch (err) {
-      if (atCapacity && !stopped) return;
+      if (!stopped && pool && (pool.totalCount >= POOL_MAX || pool.idleCount > 0)) return;
       throw err;
     }
     if (stopped) throw new Error("postgres transport stopped during authorization");
@@ -564,13 +601,8 @@ export function createPostgresTransport({
           const failedPool = pool;
           pool = null;
           if (failedPool) {
-            try {
-              await failedPool.end();
-            } catch {
-              /* already ended */
-            }
+            await endPoolBounded(failedPool, Date.now() + stopTimeoutMs);
           }
-          activeClients.clear();
           // Deterministic by TYPE or generic non-retryable seam flag, not by
           // provider-specific error codes or message text.
           const deterministic = err instanceof SchemaTooNewError ||
@@ -851,26 +883,10 @@ export function createPostgresTransport({
           sweepTimer = null;
         }
         const deadline = Date.now() + stopTimeoutMs;
-        const remainingMs = () => Math.max(0, deadline - Date.now());
-        async function awaitBounded(promise) {
-          const settled = Promise.resolve(promise).then(() => true, () => true);
-          let t;
-          try {
-            return await Promise.race([
-              settled,
-              new Promise((resolve) => {
-                t = setTimeout(() => resolve(false), remainingMs());
-                t.unref?.();
-              }),
-            ]);
-          } finally {
-            clearTimeout(t);
-          }
-        }
 
         // Start credential teardown synchronously so subprocess cancellation signals
         // fire immediately, then unblock any credential waiters and abort any active
-        // migration/handshake clients without waiting on a stalled close().
+        // migration or pre-handshake connecting clients without waiting on close().
         let closePromise;
         let credentialError = null;
         try {
@@ -882,28 +898,30 @@ export function createPostgresTransport({
         closePromise.catch((err) => { credentialError = err; });
         notifyStopped();
         // Claim pool ownership before aborting clients so init()'s catch does not
-        // race to run an unbounded pool.end() ahead of stop()'s bounded teardown.
+        // race to run pool teardown ahead of stop().
         const currentPool = pool;
         pool = null;
-        if (migrateClient) abortClient(migrateClient);
-        if (migrating) abortActiveClients();
+        if (migrating) {
+          abortActiveClients();
+        } else {
+          if (migrateClient) abortClient(migrateClient);
+          abortConnectingClients();
+          // If init()'s catch already claimed the failed pool, abort any lingering sockets.
+          if (!currentPool && activeClients.size > 0) abortActiveClients();
+        }
 
-        try {
-          await awaitBounded(closePromise);
-        } finally {
+        const drainAndEndPool = async () => {
           // Wait for an in-flight delivery cycle within the shared stopTimeoutMs budget;
           // if a query or handler stalls past teardown grace, abort active sockets so
           // shutdown cannot hang indefinitely.
           if (drainPromise) {
-            const drained = await awaitBounded(drainPromise);
+            const drained = await awaitWithDeadline(drainPromise, deadline);
             if (!drained) abortActiveClients();
           }
-          if (currentPool) {
-            const ended = await awaitBounded(Promise.resolve().then(() => currentPool.end()));
-            if (!ended) abortActiveClients();
-            activeClients.clear();
-          }
-        }
+          await endPoolBounded(currentPool, deadline);
+        };
+
+        await Promise.all([awaitWithDeadline(closePromise, deadline), drainAndEndPool()]);
         if (credentialError) throw credentialError;
       })();
       return stopping;

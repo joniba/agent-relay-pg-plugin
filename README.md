@@ -234,9 +234,9 @@ If the database can't be reached **at startup**, the transport handles it withou
 the local mesh (that would split your machines onto separate stores without telling you):
 
 - **Transient** failures (temporary network or database blips) are **retried a few times**;
-  **deterministic** ones (missing sign-in / `az login` required, wrong tenant/account,
-  authorization timeout, or an unsupported newer schema) **fail fast**. Either way, if startup
-  can't complete, the session runs **inactive**.
+  **deterministic** ones (missing sign-in / `az login` required, wrong tenant/account such as
+  `AADSTS50020`, authorization timeout, or an unsupported newer schema) **fail fast**. Either way,
+  if startup can't complete, the session runs **inactive**.
 - Fix the cause — network, Azure login/tenant, or schema compatibility — and **restart**. Or remove the
   plugin folder and restart to return to the local SQLite default.
 - A transient **mid-session** blip is ridden out by the receive poll loop (it resumes on the next poll,

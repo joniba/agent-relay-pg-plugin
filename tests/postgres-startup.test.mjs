@@ -506,6 +506,44 @@ test("at-capacity pool still reuses returning healthy connection when credential
   await transport.stop();
 });
 
+test("failing prefetch propagates error when busy connections retired below POOL_MAX during wait", async () => {
+  const state = { idleCount: 0, totalCount: 4, waitingCount: 0 };
+  let calls = 0;
+  let queries = 0;
+  class RetiringPool {
+    get idleCount() { return state.idleCount; }
+    get totalCount() { return state.totalCount; }
+    get waitingCount() { return state.waitingCount; }
+    on() {}
+    async connect() {
+      return {
+        query: async () => ({ rows: [{ key: "schema_version", value: "999" }, { key: "min_reader_version", value: "1" }] }),
+        release() {},
+      };
+    }
+    async query() { queries++; return { rows: [] }; }
+    async end() {}
+  }
+  const transport = createPostgresTransport({
+    host: "test.invalid", user: "test", database: "test",
+    loadPg: async () => ({ default: { Pool: RetiringPool } }),
+  });
+  await transport.init({
+    self: { id: "test", name: "test" },
+    credentials: {
+      get: async () => {
+        if (++calls === 1) return "initial-tok";
+        state.totalCount = 2; // connections retired while auth was running
+        throw new Error("az login required");
+      },
+    },
+  });
+  await assert.rejects(transport.listAgents(), /az login required/);
+  assert.equal(queries, 0);
+  assert.equal(calls, 2);
+  await transport.stop();
+});
+
 test("real pg driver: stop() aborts pre-handshake stall and checked-out stalled migration without uncaught error", async (t) => {
   const uncaught = [];
   const onUncaught = (err) => uncaught.push(err);
