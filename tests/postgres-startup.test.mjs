@@ -1,3 +1,4 @@
+import { createServer } from "node:net";
 import { mock, test } from "node:test";
 import assert from "node:assert/strict";
 import { createPostgresTransport } from "../transport/postgres.mjs";
@@ -344,4 +345,279 @@ test("stop() during migrate() rejects init() instead of resolving with a null po
   finishMigrate.resolve();
   await stopping;
   await assert.rejects(boot, /stopped during initialization/);
+});
+
+test("stop() aborts stalled migrate() client stream immediately and bounds stalled pool.end()", async () => {
+  const locked = Promise.withResolvers();
+  let abortQuery;
+  let destroyed = 0;
+  let releasedWithErr = null;
+  let endCalled = 0;
+  class HangingPool {
+    on() {}
+    async connect() {
+      const client = {
+        connection: {
+          stream: {
+            destroy(err) {
+              destroyed++;
+              abortQuery?.(err);
+            },
+          },
+        },
+        query: (sql) => {
+          if (sql.includes("pg_advisory_xact_lock")) {
+            locked.resolve();
+            return new Promise((_resolve, reject) => { abortQuery = reject; });
+          }
+          return Promise.resolve({ rows: [] });
+        },
+        release(err) { releasedWithErr = err; },
+      };
+      return client;
+    }
+    end() {
+      endCalled++;
+      return new Promise(() => {}); // simulates stalled pool.end()
+    }
+  }
+  const transport = createPostgresTransport({
+    host: "test.invalid", user: "test", database: "test",
+    stopTimeoutMs: 20,
+    loadPg: async () => ({ default: { Pool: HangingPool } }),
+  });
+  const boot = transport.init({
+    self: { id: "test", name: "test" },
+    credentials: { get: async () => "tok" },
+  });
+  const bootRejected = assert.rejects(boot, /postgres transport stopped/);
+  await locked.promise;
+  await transport.stop();
+  await bootRejected;
+  assert.ok(destroyed >= 1);
+  assert.ok(releasedWithErr);
+  assert.equal(endCalled, 1);
+});
+
+test("at-capacity pool still pre-acquires credentials outside pg's timer when retiring an expired client", async () => {
+  const order = [];
+  const poolOptions = [];
+  const state = { idleCount: 0, totalCount: 4, waitingCount: 0 };
+  let calls = 0;
+  class FullPool {
+    constructor(opts) { poolOptions.push(opts); }
+    get idleCount() { return state.idleCount; }
+    get totalCount() { return state.totalCount; }
+    get waitingCount() { return state.waitingCount; }
+    on() {}
+    async connect() {
+      await poolOptions[0].password();
+      return {
+        query: async () => ({ rows: [{ key: "schema_version", value: "999" }, { key: "min_reader_version", value: "1" }] }),
+        release() {},
+      };
+    }
+    async query() {
+      order.push("pool.query");
+      // Simulates an expired busy client retiring and opening a replacement inside pg's timer.
+      await poolOptions[0].password();
+      return { rows: [] };
+    }
+    async end() {}
+  }
+  const transport = createPostgresTransport({
+    host: "test.invalid", user: "test", database: "test",
+    loadPg: async () => ({ default: { Pool: FullPool } }),
+  });
+  await transport.init({
+    self: { id: "test", name: "test" },
+    credentials: {
+      get: async () => {
+        calls++;
+        order.push(`cred:${calls}`);
+        return `tok-${calls}`;
+      },
+    },
+  });
+  await transport.listAgents();
+  assert.equal(calls, 2);
+  assert.deepEqual(order, ["cred:1", "cred:2", "pool.query"]);
+  await transport.stop();
+});
+
+test("stop() unblocks init() when a conforming credential provider omits close() and get() hangs", async () => {
+  const started = Promise.withResolvers();
+  const transport = createPostgresTransport({
+    host: "test.invalid", user: "test", database: "test",
+    loadPg: async () => ({ default: { Pool: class { constructor() { throw new Error("unexpected pool"); } } } }),
+  });
+  const boot = transport.init({
+    self: { id: "test", name: "test" },
+    credentials: {
+      get: () => {
+        started.resolve();
+        return new Promise(() => {});
+      },
+    },
+  });
+  const bootRejected = assert.rejects(boot, /stopped during authorization/);
+  await started.promise;
+  await transport.stop();
+  await bootRejected;
+});
+
+test("at-capacity pool still reuses returning healthy connection when credential prefetch fails", async () => {
+  let calls = 0;
+  let queries = 0;
+  class BusyHealthyPool {
+    get idleCount() { return 0; }
+    get totalCount() { return 4; }
+    get waitingCount() { return 0; }
+    on() {}
+    async connect() {
+      return {
+        query: async () => ({ rows: [{ key: "schema_version", value: "999" }, { key: "min_reader_version", value: "1" }] }),
+        release() {},
+      };
+    }
+    async query() {
+      queries++;
+      return { rows: [] };
+    }
+    async end() {}
+  }
+  const transport = createPostgresTransport({
+    host: "test.invalid", user: "test", database: "test",
+    loadPg: async () => ({ default: { Pool: BusyHealthyPool } }),
+  });
+  await transport.init({
+    self: { id: "test", name: "test" },
+    credentials: {
+      get: async () => {
+        if (++calls === 1) return "initial-tok";
+        throw new Error("az login required");
+      },
+    },
+  });
+  const agents = await transport.listAgents();
+  assert.deepEqual(agents, []);
+  assert.equal(queries, 1);
+  assert.equal(calls, 2);
+  await transport.stop();
+});
+
+test("failing prefetch propagates error when busy connections retired below POOL_MAX during wait", async () => {
+  const state = { idleCount: 0, totalCount: 4, waitingCount: 0 };
+  let calls = 0;
+  let queries = 0;
+  class RetiringPool {
+    get idleCount() { return state.idleCount; }
+    get totalCount() { return state.totalCount; }
+    get waitingCount() { return state.waitingCount; }
+    on() {}
+    async connect() {
+      return {
+        query: async () => ({ rows: [{ key: "schema_version", value: "999" }, { key: "min_reader_version", value: "1" }] }),
+        release() {},
+      };
+    }
+    async query() { queries++; return { rows: [] }; }
+    async end() {}
+  }
+  const transport = createPostgresTransport({
+    host: "test.invalid", user: "test", database: "test",
+    loadPg: async () => ({ default: { Pool: RetiringPool } }),
+  });
+  await transport.init({
+    self: { id: "test", name: "test" },
+    credentials: {
+      get: async () => {
+        if (++calls === 1) return "initial-tok";
+        state.totalCount = 2; // connections retired while auth was running
+        throw new Error("az login required");
+      },
+    },
+  });
+  await assert.rejects(transport.listAgents(), /az login required/);
+  assert.equal(queries, 0);
+  assert.equal(calls, 2);
+  await transport.stop();
+});
+
+test("real pg driver: stop() aborts pre-handshake stall and checked-out stalled migration without uncaught error", async (t) => {
+  const uncaught = [];
+  const onUncaught = (err) => uncaught.push(err);
+  process.on("uncaughtException", onUncaught);
+  t.after(() => process.off("uncaughtException", onUncaught));
+
+  // Case A: TCP server accepts and stalls before PostgreSQL startup handshake completes.
+  const acceptedA = Promise.withResolvers();
+  const socketsA = new Set();
+  const srvA = createServer((sock) => {
+    socketsA.add(sock);
+    sock.on("close", () => socketsA.delete(sock));
+    acceptedA.resolve();
+  });
+  await new Promise((r) => srvA.listen(0, "127.0.0.1", r));
+  t.after(() => {
+    for (const s of socketsA) s.destroy();
+    srvA.close();
+  });
+
+  const tA = createPostgresTransport({
+    host: "127.0.0.1", port: srvA.address().port, user: "test", database: "test",
+    ssl: false, connectionTimeoutMillis: 15_000, stopTimeoutMs: 500, connectMaxAttempts: 1,
+  });
+  const bootA = tA.init({ self: { id: "a", name: "a" }, credentials: { get: async () => "pw" } });
+  const bootARejected = assert.rejects(bootA, /stopped|terminated/i);
+  await acceptedA.promise;
+  await tA.stop();
+  await bootARejected;
+
+  // Case B: Minimal PG wire stub completes AuthOk + BEGIN, then stalls on pg_advisory_xact_lock.
+  const lockedB = Promise.withResolvers();
+  const socketsB = new Set();
+  const authOkAndReady = Buffer.from([
+    0x52, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, // AuthOk
+    0x5a, 0x00, 0x00, 0x00, 0x05, 0x49,                   // ReadyForQuery ('I')
+  ]);
+  const beginComplete = Buffer.concat([
+    Buffer.from([0x43, 0x00, 0x00, 0x00, 0x0a]), Buffer.from("BEGIN\0"),
+    Buffer.from([0x5a, 0x00, 0x00, 0x00, 0x05, 0x54]),    // ReadyForQuery ('T')
+  ]);
+  const srvB = createServer((sock) => {
+    socketsB.add(sock);
+    sock.on("close", () => socketsB.delete(sock));
+    let started = false;
+    sock.on("data", (chunk) => {
+      if (!started) {
+        started = true;
+        sock.write(authOkAndReady);
+        return;
+      }
+      const text = chunk.toString("utf8");
+      if (text.includes("BEGIN")) {
+        sock.write(beginComplete);
+      } else if (text.includes("pg_advisory_xact_lock")) {
+        lockedB.resolve(); // hold lock forever until client aborts
+      }
+    });
+  });
+  await new Promise((r) => srvB.listen(0, "127.0.0.1", r));
+  t.after(() => {
+    for (const s of socketsB) s.destroy();
+    srvB.close();
+  });
+
+  const tB = createPostgresTransport({
+    host: "127.0.0.1", port: srvB.address().port, user: "test", database: "test",
+    ssl: false, connectionTimeoutMillis: 15_000, stopTimeoutMs: 500, connectMaxAttempts: 1,
+  });
+  const bootB = tB.init({ self: { id: "b", name: "b" }, credentials: { get: async () => "pw" } });
+  const bootBRejected = assert.rejects(bootB, /stopped during initialization/);
+  await lockedB.promise;
+  await tB.stop();
+  await bootBRejected;
+  await new Promise((r) => setTimeout(r, 25));
+  assert.deepEqual(uncaught, []);
 });

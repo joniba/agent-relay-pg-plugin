@@ -146,3 +146,26 @@ test("null expiresOnTimestamp is treated as uncacheable rather than expired", as
   assert.equal(await creds.get(), "tok-2");
   assert.equal(calls, 2);
 });
+
+test("close() prevents queued acquisition before microtask starts and runs source.close() once", async () => {
+  let getCalls = 0;
+  let closeCalls = 0;
+  const creds = createAzureEntraCredentials({
+    credential: {
+      async getToken() {
+        getCalls++;
+        return { token: "tok", expiresOnTimestamp: Date.now() + 600_000 };
+      },
+      async close() {
+        closeCalls++;
+      },
+    },
+  });
+  const pending = creds.get();
+  const closing1 = creds.close();
+  assert.equal(closeCalls, 1); // source.close() fires synchronously on first close()
+  await Promise.all([closing1, creds.close()]);
+  await assert.rejects(pending, /closed/);
+  assert.equal(getCalls, 0);
+  assert.equal(closeCalls, 1);
+});

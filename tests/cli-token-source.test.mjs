@@ -209,19 +209,34 @@ test("resolveAzureCli skips directories, trims around quotes, and resolves Windo
   assert.deepEqual(resolved.prefix, ["-IBm", "azure.cli"]);
 });
 
-test("AADSTS50020 marks failure non-retryable and preserves lowercase Windows telemetry override", async () => {
-  const env = { azure_core_collect_telemetry: "true" };
+test("AADSTS50020 and sign-in-required errors are non-retryable and telemetry is forced off", async () => {
+  const env = {
+    azure_core_collect_telemetry: "true",
+    AZURE_CORE_COLLECT_TELEMETRY: "true",
+  };
   const h = harness({ env });
   const pending = h.source.getToken("https://example.invalid/.default");
   const rejected = assert.rejects(
     pending,
     err => /AADSTS50020/.test(err.message) && err.retryable === false,
   );
+  const childEnv = h.launches[0][2].env;
+  assert.equal(childEnv.AZURE_CORE_COLLECT_TELEMETRY, "false");
   if (process.platform === "win32") {
-    assert.equal(h.launches[0][2].env.azure_core_collect_telemetry, "true");
-    assert.equal(h.launches[0][2].env.AZURE_CORE_COLLECT_TELEMETRY, undefined);
+    assert.equal(childEnv.azure_core_collect_telemetry, undefined);
   }
+  assert.equal(env.AZURE_CORE_COLLECT_TELEMETRY, "true");
   h.child.stderr.emit("data", "AADSTS50020: User account does not exist in tenant");
   h.child.emit("close", 1);
   await rejected;
+
+  const h2 = harness({ env: {} });
+  const p2 = h2.source.getToken("https://example.invalid/.default");
+  const r2 = assert.rejects(
+    p2,
+    err => /run 'az login'/.test(err.message) && err.retryable === false,
+  );
+  h2.child.stderr.emit("data", "ERROR: Please run 'az login' to setup account.");
+  h2.child.emit("close", 1);
+  await r2;
 });

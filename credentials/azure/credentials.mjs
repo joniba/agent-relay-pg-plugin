@@ -53,6 +53,7 @@ export function createAzureEntraCredentials({
   let cached = null;
   let acquiring = null;
   let closed = false;
+  let closing = null;
 
   return {
     async get() {
@@ -63,6 +64,7 @@ export function createAzureEntraCredentials({
       }
       if (!acquiring) {
         acquiring = Promise.resolve().then(async () => {
+          if (closed) throw new Error("Azure authorization provider is closed");
           const started = clock();
           log("authorization request started");
           try {
@@ -93,10 +95,13 @@ export function createAzureEntraCredentials({
         if (acquiring === request) acquiring = null;
       }
     },
-    async close() {
+    close() {
       closed = true;
       cached = null;
-      await source.close?.();
+      closing ??= (async () => {
+        await source.close?.();
+      })();
+      return closing;
     },
   };
 }
