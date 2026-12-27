@@ -1,7 +1,8 @@
 import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { parseEnv } from "node:util";
-import { connectionOptions } from "../connection-options.mjs";
+import { setTimeout as delay } from "node:timers/promises";
+import { connectionOptions, driverOptions } from "../connection-options.mjs";
 import { createAzureEntraCredentials } from "../credentials/azure/index.mjs";
 import { CACHE_ERROR, CACHE_FILE } from "../credentials/azure/windows-cache.mjs";
 import { SIGN_IN_REQUIRED, WRONG_ACCOUNT } from "../credentials/azure/cli-token-source.mjs";
@@ -98,12 +99,23 @@ export async function checkConnection(env, { getCredentials = createAzureEntraCr
   const pg = connect ? null : (await import("pg")).default;
   const makeClient = connect ?? (params => new pg.Client(params));
   signal?.throwIfAborted();
-  const client = makeClient({ ...options, password, connectionTimeoutMillis: 15_000, query_timeout: 10_000 });
+  const client = makeClient({ ...driverOptions(env), ...options, password, connectionTimeoutMillis: 15_000, query_timeout: 10_000 });
   let socketFailure;
   let failed = false;
   let connected = false;
   let closing;
-  const end = () => closing ??= Promise.resolve().then(() => client.end());
+  const end = () => closing ??= (async () => {
+    const timer = new AbortController();
+    try {
+      const ended = Promise.resolve().then(() => client.end()).then(() => true);
+      const finished = await Promise.race([ended, delay(2_000, false, { signal: timer.signal })]);
+      if (!finished) {
+        // pg waits for the peer to close its socket, even after SELECT 1 returned.
+        client.connection?.stream?.destroy();
+        throw new Error("PostgreSQL verification could not close its test connection.");
+      }
+    } finally { timer.abort(); }
+  })();
   const stopConnection = () => { if (connected) void end().catch(() => {}); };
   signal?.addEventListener("abort", stopConnection, { once: true });
   client.on("error", error => { socketFailure ??= error; });

@@ -1,6 +1,6 @@
 import { createAzureCliTokenSource, AUTHORIZATION_TIMEOUT_MS, SIGN_IN_REQUIRED, WRONG_ACCOUNT } from "./cli-token-source.mjs";
 import { CACHE_ERROR } from "./windows-cache.mjs";
-import { isManagedAzureProfile } from "./profile.mjs";
+import { isManagedAzureProfile, MANAGED_PROFILE } from "./profile.mjs";
 
 function authorizationFailureReason(error) {
   if (error?.code === CACHE_ERROR) return "Azure sign-in cache missing or unreadable; run the PostgreSQL plugin's repair command";
@@ -52,7 +52,7 @@ export function createAzureEntraCredentials({
   credential, scope = PG_AAD_SCOPE, tenantId, env = process.env,
   log = () => {}, clock = Date.now, timeoutMs,
 } = {}) {
-  const managed = isManagedAzureProfile(env.AZURE_CONFIG_DIR);
+  const managed = isManagedAzureProfile(env.AZURE_CONFIG_DIR, env[MANAGED_PROFILE]);
   const deadline = timeoutMs ?? (managed && process.platform === "win32" ? 300_000 : AUTHORIZATION_TIMEOUT_MS);
   const source = credential ?? createAzureCliTokenSource({ tenantId, env, log, timeoutMs: deadline, managed });
   let cached = null;

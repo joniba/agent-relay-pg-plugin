@@ -49,13 +49,14 @@ test("doctor gives the repair command for a cache failure without touching Postg
 test("doctor uses the credential first and verifies with a read-only SQL query", async () => {
   const calls = [];
   await checkConnection({ AGENT_RELAY_PG_HOST: "db.example.invalid", AGENT_RELAY_PG_USER: "relay",
-    AGENT_RELAY_PG_DB: "db", AGENT_RELAY_AZURE_TENANT: "example-tenant" }, {
+    AGENT_RELAY_PG_DB: "db", AGENT_RELAY_AZURE_TENANT: "example-tenant", PGOPTIONS: "-c statement_timeout=8000" }, {
     getCredentials({ tenantId }) {
       assert.equal(tenantId, "example-tenant");
       return { async get() { calls.push("authorize"); return "fixture-token"; }, async close() { calls.push("close credentials"); } };
     },
     connect(options) {
       assert.equal(options.password, "fixture-token");
+      assert.equal(options.options, "-c statement_timeout=8000");
       assert.deepEqual(options.ssl, { rejectUnauthorized: true });
       return {
         on() {},
@@ -65,24 +66,24 @@ test("doctor uses the credential first and verifies with a read-only SQL query",
       };
     },
   });
-
-  test("doctor sanitizes a socket error emitted during verification and closes the client", async () => {
-    const client = new EventEmitter();
-    let closed = false;
-    client.connect = async () => {};
-    client.query = async () => {
-      const error = Object.assign(new Error("private server diagnostic"), { code: "ECONNRESET" });
-      client.emit("error", error);
-      throw error;
-    };
-    client.end = async () => { closed = true; };
-    await assert.rejects(checkConnection({
-      AGENT_RELAY_PG_HOST: "db.example.invalid", AGENT_RELAY_PG_USER: "relay",
-      AGENT_RELAY_PG_DB: "db", AGENT_RELAY_PG_PASSWORD: "test password",
-    }, { connect: () => client }), error =>
-      /PostgreSQL verification failed \(ECONNRESET\)/.test(error.message) &&
-      !error.message.includes("private server diagnostic"));
-    assert.equal(closed, true);
-  });
   assert.deepEqual(calls, ["authorize", "close credentials", "connect", "SELECT 1", "disconnect"]);
+});
+
+test("doctor sanitizes a socket error emitted during verification and closes the client", async () => {
+  const client = new EventEmitter();
+  let closed = false;
+  client.connect = async () => {};
+  client.query = async () => {
+    const error = Object.assign(new Error("private server diagnostic"), { code: "ECONNRESET" });
+    client.emit("error", error);
+    throw error;
+  };
+  client.end = async () => { closed = true; };
+  await assert.rejects(checkConnection({
+    AGENT_RELAY_PG_HOST: "db.example.invalid", AGENT_RELAY_PG_USER: "relay",
+    AGENT_RELAY_PG_DB: "db", AGENT_RELAY_PG_PASSWORD: "test password",
+  }, { connect: () => client }), error =>
+    /PostgreSQL verification failed \(ECONNRESET\)/.test(error.message) &&
+    !error.message.includes("private server diagnostic"));
+  assert.equal(closed, true);
 });

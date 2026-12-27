@@ -6,7 +6,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createAzureCliTokenSource, resolveAzureCli } from "../credentials/azure/cli-token-source.mjs";
 import { CACHE_ERROR, CACHE_FILE } from "../credentials/azure/windows-cache.mjs";
-import { markManagedAzureProfile } from "../credentials/azure/profile.mjs";
+import { MANAGED_PROFILE, markManagedAzureProfile } from "../credentials/azure/profile.mjs";
 
 function harness(options = {}) {
   const child = new EventEmitter();
@@ -181,12 +181,33 @@ test("a saved account does not turn an ordinary profile override into a managed 
   const profile = mkdtempSync(join(tmpdir(), "relay-legacy-cache-"));
   t.after(() => rmSync(profile, { recursive: true }));
   writeFileSync(join(profile, CACHE_FILE), "encrypted bytes");
-  const h = harness({ platform: "win32", env: { AZURE_CONFIG_DIR: profile, AGENT_RELAY_AZURE_ACCOUNT: "test@example.invalid" } });
+  const h = harness({ platform: "win32", env: {
+    AZURE_CONFIG_DIR: profile, [MANAGED_PROFILE]: join(profile, "other-profile"),
+    AGENT_RELAY_AZURE_ACCOUNT: "test@example.invalid",
+  } });
   const pending = h.source.getToken("https://example.invalid");
   assert.equal(h.launches[0][2].env.AZURE_CONFIG_DIR, profile);
   h.child.stdout.emit("data", JSON.stringify({ accessToken: "test-token", expires_on: Date.now() / 1000 + 3600 }));
   h.child.emit("close", 0);
   assert.equal((await pending).token, "test-token");
+});
+
+test("a recorded managed profile remains protected without the marker file", async t => {
+  const profile = mkdtempSync(join(tmpdir(), "relay-recorded-cache-"));
+  t.after(() => rmSync(profile, { recursive: true }));
+  const file = join(profile, CACHE_FILE);
+  writeFileSync(file, "encrypted bytes");
+  const h = harness({ platform: "win32", env: { AZURE_CONFIG_DIR: profile, [MANAGED_PROFILE]: profile } });
+  const pending = h.source.getToken("https://example.invalid");
+  const childProfile = h.launches[0][2].env.AZURE_CONFIG_DIR;
+  assert.notEqual(childProfile, profile);
+  const rejected = assert.rejects(pending, /cancelled/);
+  writeFileSync(join(childProfile, CACHE_FILE), "");
+  const closing = h.source.close();
+  h.child.emit("close", null);
+  await rejected;
+  await closing;
+  assert.equal(readFileSync(file, "utf8"), "encrypted bytes");
 });
 
 test("synchronous launcher errors are sanitized without exposing private paths", async () => {

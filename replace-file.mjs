@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { renameSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, openSync, renameSync, rmSync, writeFileSync } from "node:fs";
 
 export function replaceFile(path, bytes) {
   const staged = `${path}.${randomUUID()}.tmp`;
-  writeFileSync(staged, bytes, { flag: "wx", mode: 0o600 });
+  const fd = openSync(staged, "wx", 0o600);
   try {
+    try { writeFileSync(fd, bytes); }
+    finally { closeSync(fd); }
     for (let i = 0; ; i++) {
       try { renameSync(staged, path); return; }
       catch (error) {

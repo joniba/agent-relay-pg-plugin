@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { resolveAzureCli } from "../credentials/azure/cli-token-source.mjs";
-import { markManagedAzureProfile } from "../credentials/azure/profile.mjs";
+import { isManagedAzureProfile, MANAGED_PROFILE, markManagedAzureProfile } from "../credentials/azure/profile.mjs";
 import { replaceFile } from "../replace-file.mjs";
 import { resolvePluginConfig } from "../env-file.mjs";
 import { ACCOUNT, TENANT, PROFILE, CONNECTION, assertExpectedLogin, checkConnection, configText, rememberedIdentity, setConfig, validateConnection } from "./setup.mjs";
@@ -27,16 +28,26 @@ function run(command, args, env, signal) {
 }
 
 function installed(plugin) {
-  return existsSync(join(plugin, "index.mjs"));
+  try {
+    const installedPackage = join(plugin, "package.json");
+    const pkg = JSON.parse(configText(installedPackage));
+    if (pkg.name !== "agent-relay-pg" || !statSync(join(plugin, "index.mjs")).isFile()) return false;
+    const driver = createRequire(installedPackage).resolve("pg");
+    const local = relative(join(plugin, "node_modules", "pg"), driver);
+    return !isAbsolute(local) && local.split(/[\\/]/)[0] !== "..";
+  } catch (error) {
+    if (error.code === "ENOENT" || error.code === "MODULE_NOT_FOUND" || error instanceof SyntaxError) return false;
+    throw error;
+  }
 }
 
-function installFiles(ref, env, signal) {
+function installFiles(ref, env) {
   const npm = env.npm_execpath;
   if (!npm || !isAbsolute(npm) || basename(npm) !== "npm-cli.js") {
     throw new Error("Run the installer through npx so it can invoke the supported Agent Relay installer.");
   }
   return run(process.execPath, [npm, "exec", "--yes", "--package=github:joniba/agent-relay#main",
-    "--", "agent-relay", "--add-plugin", REPO, "--ref", ref, "--no-statusline"], env, signal);
+    "--", "agent-relay", "--add-plugin", REPO, "--ref", ref, "--no-statusline"], env);
 }
 
 function assertRetainedConfig(plugin, file) {
@@ -72,6 +83,7 @@ async function login(values, home, env, ask, reserve, signal) {
   writeFileSync(join(profile, "config"), config, { flag: "wx", mode: 0o600 });
   const launch = resolveAzureCli(cliEnv);
   if (launch.installer) cliEnv.AZ_INSTALLER = "MSI";
+  console.log("Starting Azure CLI; it may take several minutes before the URL and code appear.");
   await run(launch.command, [...launch.prefix, "login", "--use-device-code", "--tenant", values[TENANT],
     "--allow-no-subscriptions", "--output", "none"], cliEnv, signal);
   assertExpectedLogin(profile, values[ACCOUNT], values[TENANT]);
@@ -93,20 +105,22 @@ async function main() {
   if (!isAbsolute(home)) throw new Error("COPILOT_HOME must be an absolute path.");
   const plugin = join(home, "extensions", "agent-relay", "plugins", "agent-relay-pg");
   const { file: found, effective: env, shell } = resolvePluginConfig({ baseDir: plugin });
-  const file = found?.path || shell.AGENT_RELAY_ENV_FILE || join(plugin, ".env");
-  if (!isAbsolute(file)) throw new Error("AGENT_RELAY_ENV_FILE must be an absolute path.");
+  if (shell.AGENT_RELAY_PLUGIN_DIR || shell.AGENT_RELAY_PLUGINS) {
+    throw new Error("This command manages the default Agent Relay installation. Unset AGENT_RELAY_PLUGIN_DIR and AGENT_RELAY_PLUGINS, or manage your custom installation separately.");
+  }
+  const file = resolve(found?.path || shell.AGENT_RELAY_ENV_FILE || join(plugin, ".env"));
   const text = found?.text ?? configText(file);
   const saved = found?.values ?? {};
   if (action === "install") assertRetainedConfig(plugin, file);
   if (action === "doctor") {
-    if (!installed(plugin)) throw new Error("The PostgreSQL plugin is not installed. Run install.");
+    if (!installed(plugin)) throw new Error("The PostgreSQL plugin is missing or incomplete. Run install.");
     await checkConnection(env);
     console.log("Relay PostgreSQL connection verified. No settings changed.");
     return;
   }
-  if (action === "repair" && !installed(plugin)) throw new Error("The PostgreSQL plugin is not installed. Run install.");
+  if (action === "repair" && !installed(plugin)) throw new Error("The PostgreSQL plugin is missing or incomplete. Run install.");
   if (action === "install" && CONNECTION.every(key => env[key]) &&
-      (env.AGENT_RELAY_PG_PASSWORD || saved[ACCOUNT] && saved[TENANT] && saved[PROFILE])) {
+      (env.AGENT_RELAY_PG_PASSWORD || saved[ACCOUNT] && saved[TENANT] && isManagedAzureProfile(env[PROFILE], env[MANAGED_PROFILE]))) {
     // A configured installation can be upgraded without an interactive prompt.
     await checkConnection(env);
     await installFiles(args[1] ?? "main", process.env);
@@ -120,8 +134,12 @@ async function main() {
   if (!process.stdin.isTTY || !process.stdout.isTTY) {
     throw new Error("Run this command in an interactive terminal to configure or repair the Azure sign-in.");
   }
-  if (!env.AGENT_RELAY_PG_PASSWORD && shell[PROFILE]) throw new Error("Unset the shell's AZURE_CONFIG_DIR override before configuring Relay. The command will manage a separate profile.");
-  if (!env.AGENT_RELAY_PG_PASSWORD && (shell[ACCOUNT] || shell[TENANT])) throw new Error("Unset shell overrides for the Relay account and tenant before configuring its saved sign-in.");
+  if (action === "install" && CONNECTION.some(key => Object.hasOwn(shell, key) && !shell[key].trim())) {
+    throw new Error("Unset empty shell overrides for the Relay database host, role or name before setup.");
+  }
+  if (!env.AGENT_RELAY_PG_PASSWORD && [PROFILE, ACCOUNT, TENANT, MANAGED_PROFILE].some(key => Object.hasOwn(shell, key))) {
+    throw new Error("Unset the shell's Azure profile, account, and tenant overrides before configuring Relay's dedicated sign-in.");
+  }
   const abort = new AbortController();
   const cancel = () => abort.abort();
   process.once("SIGINT", cancel);
@@ -141,7 +159,8 @@ async function main() {
     const values = {};
     if (action === "install") {
       for (const [i, label] of ["PostgreSQL hostname", "PostgreSQL role (may differ from the Azure sign-in email)", "Database name"].entries()) {
-        values[CONNECTION[i]] = env[CONNECTION[i]] || (await ask(`${label}: `)).trim();
+        const key = CONNECTION[i];
+        if (!env[key]) values[key] = (await ask(`${label}: `)).trim();
       }
     }
     validateConnection({ ...env, ...values });
@@ -162,12 +181,17 @@ async function main() {
         input.close();
         return reply;
       }, profile => { candidate = profile; }, abort.signal);
+      values[MANAGED_PROFILE] = values[PROFILE];
     }
     const updated = setConfig(text, values);
     console.log("Checking the PostgreSQL connection. Azure CLI may take several minutes on a busy machine.");
     await checkConnection({ ...env, ...values }, { signal: abort.signal });
     abort.signal.throwIfAborted();
-    if (action === "install") await installFiles(args[1] ?? "main", process.env, abort.signal);
+    if (action === "install") {
+      console.log("Installing the verified plugin. Let this file-copy step finish before closing the terminal.");
+      await installFiles(args[1] ?? "main", process.env);
+    }
+    abort.signal.throwIfAborted();
     if (configText(file) !== text) throw new Error("Relay settings changed during setup. The new sign-in was not applied.");
     replaceFile(file, updated);
     savedProfile = true;

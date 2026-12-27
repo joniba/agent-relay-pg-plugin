@@ -49,6 +49,11 @@ An already-running session with a known invalid managed profile does not keep st
 processes while waiting for that reload. If your organization blocks device-code sign-in, contact
 its administrator; setup does not bypass that policy or change your other profiles.
 
+To run the installed `doctor` or `repair` without downloading the command again, run
+`node "<COPILOT_HOME>/extensions/agent-relay/plugins/agent-relay-pg/scripts/agent-relay-pg.mjs" doctor`
+or replace `doctor` with `repair`. Use the guided commands for the default plugin installation;
+for a custom plugin directory or entry list, use the manual configuration path below.
+
 ### Manual configuration / automation
 
 The optional manual path is to install with the core installer and supply the following
@@ -304,6 +309,7 @@ messaging *without* deleting the database, just uninstall the plugin — see abo
 | `AGENT_RELAY_PG_PASSWORD` | Use password auth instead of Entra (local / CI). |
 | `AGENT_RELAY_AZURE_TENANT` | Target tenant id for `az login` / token (multi-tenant or MFA). |
 | `AGENT_RELAY_AZURE_ACCOUNT` | Expected Azure sign-in email, saved by guided setup or repair. It is not the PostgreSQL role. |
+| `AGENT_RELAY_AZURE_MANAGED_PROFILE` | The profile path recorded by setup and repair. Leave this value unchanged when overriding `AZURE_CONFIG_DIR` for an ordinary Azure CLI profile. |
 | `AZURE_CONFIG_DIR` | Isolate the `az` profile used for the token. |
 | `AGENT_RELAY_HOST` | Override this session's machine label (default: hostname). |
 | `AGENT_RELAY_ENV_FILE` | Path to a `.env` the plugin reads its settings from at runtime (overrides the default `<plugin-dir>/.env`). |

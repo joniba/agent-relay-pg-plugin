@@ -1,5 +1,5 @@
 import { copyFileSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { isAbsolute, join } from "node:path";
+import { join, resolve } from "node:path";
 import { REPAIR_COMMAND } from "./profile.mjs";
 import { replaceFile } from "../../replace-file.mjs";
 
@@ -14,8 +14,7 @@ export function cacheError() {
 }
 
 export function assertNotEmptyWindowsCache(profile) {
-  if (!isAbsolute(profile)) throw new Error("AZURE_CONFIG_DIR must be an absolute path.");
-  const info = statSync(join(profile, CACHE_FILE), { throwIfNoEntry: false });
+  const info = statSync(join(resolve(profile), CACHE_FILE), { throwIfNoEntry: false });
   if (info?.size === 0) throw cacheError();
 }
 
@@ -30,6 +29,7 @@ function readOptional(path) {
 // Azure CLI truncates its Windows cache before rewriting it. Never let a
 // subprocess we might terminate write to the working encrypted cache.
 export function stageWindowsCache(profile) {
+  profile = resolve(profile);
   const target = join(profile, CACHE_FILE);
   const original = readOptional(target);
   if (!original?.length) throw cacheError();

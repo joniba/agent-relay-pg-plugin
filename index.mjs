@@ -4,7 +4,7 @@ import { createPostgresTransport } from "./transport/postgres.mjs";
 import { createEnvPasswordCredentials } from "./credentials/env-password.mjs";
 import { createAzureEntraCredentials } from "./credentials/azure/index.mjs";
 import { resolvePluginConfig } from "./env-file.mjs";
-import { connectionOptions } from "./connection-options.mjs";
+import { connectionOptions, driverOptions } from "./connection-options.mjs";
 
 /** Strip control chars from a peer-controlled header field so it can't forge line
  * breaks / framing in the wake prompt. (Self-contained copy — this plugin does not
@@ -45,6 +45,7 @@ export default function createPgPlugin(ctx) {
       create: ({ log } = {}) =>
         createPostgresTransport({
           ...connectionOptions(env),
+          driverOptions: driverOptions(env),
           machine,
           log,
         }),

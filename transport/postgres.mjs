@@ -135,6 +135,7 @@ export function createPostgresTransport({
   maxLifetimeSeconds = 2400 + Math.floor(Math.random() * 600),
   sleep = defaultSleep,
   ssl = { rejectUnauthorized: true },
+  driverOptions = {},
   pollIntervalMs = 3000,
   heartbeatIntervalMs = 9000,
   staleMs = 45000,
@@ -597,6 +598,7 @@ export function createPostgresTransport({
                 }
               : undefined;
           pool = new pg.Pool({
+            ...driverOptions,
             host,
             user,
             database,
