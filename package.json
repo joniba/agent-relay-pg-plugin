@@ -11,6 +11,7 @@
     "connection-options.mjs",
     "replace-file.mjs",
     "scripts/agent-relay-pg.mjs",
+    "scripts/progress.mjs",
     "scripts/setup.mjs",
     "transport/",
     "credentials/"

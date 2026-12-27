@@ -22,6 +22,8 @@ Provide the database hostname, role, and database name, followed by the Azure si
 tenant ID. The database role can be different from the email you use to sign in (for example,
 for a guest user). The installer repeats the account and tenant before starting Azure sign-in.
 It prints a URL and one-time device code in the terminal; no Windows sign-in window is required.
+On slow machines the code may take several minutes to appear. The command reports the current
+step and elapsed time, including the separate Azure CLI token request after browser approval.
 It checks the saved account and tests the database connection before saving relay settings.
 Then it uses the core installer to install the plugin without replacing a custom status line.
 

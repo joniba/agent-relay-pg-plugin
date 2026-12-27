@@ -9,6 +9,7 @@ import { resolveAzureCli } from "../credentials/azure/cli-token-source.mjs";
 import { isManagedAzureProfile, MANAGED_PROFILE, markManagedAzureProfile } from "../credentials/azure/profile.mjs";
 import { replaceFile } from "../replace-file.mjs";
 import { resolvePluginConfig } from "../env-file.mjs";
+import { withProgress } from "./progress.mjs";
 import { ACCOUNT, TENANT, PROFILE, CONNECTION, assertExpectedLogin, checkConnection, configText, rememberedIdentity, setConfig, validateConnection } from "./setup.mjs";
 
 const REPO = "github:joniba/agent-relay-pg-plugin";
@@ -83,11 +84,12 @@ async function login(values, home, env, ask, reserve, signal) {
   writeFileSync(join(profile, "config"), config, { flag: "wx", mode: 0o600 });
   const launch = resolveAzureCli(cliEnv);
   if (launch.installer) cliEnv.AZ_INSTALLER = "MSI";
-  console.log("Starting Azure CLI; it may take several minutes before the URL and code appear.");
-  await run(launch.command, [...launch.prefix, "login", "--use-device-code", "--tenant", values[TENANT],
-    "--allow-no-subscriptions", "--output", "none"], cliEnv, signal);
+  await withProgress("Azure sign-in (waiting for the device code, browser approval, or Azure CLI to finish)", () =>
+    run(launch.command, [...launch.prefix, "login", "--use-device-code", "--tenant", values[TENANT],
+      "--allow-no-subscriptions", "--output", "none"], cliEnv, signal));
   assertExpectedLogin(profile, values[ACCOUNT], values[TENANT]);
   markManagedAzureProfile(profile);
+  console.log("Azure sign-in complete. The expected account and tenant were verified.");
   return profile;
 }
 
@@ -114,7 +116,7 @@ async function main() {
   if (action === "install") assertRetainedConfig(plugin, file);
   if (action === "doctor") {
     if (!installed(plugin)) throw new Error("The PostgreSQL plugin is missing or incomplete. Run install.");
-    await checkConnection(env);
+    await checkConnection(env, { progress: withProgress });
     console.log("Relay PostgreSQL connection verified. No settings changed.");
     return;
   }
@@ -122,8 +124,8 @@ async function main() {
   if (action === "install" && CONNECTION.every(key => env[key]) &&
       (env.AGENT_RELAY_PG_PASSWORD || saved[ACCOUNT] && saved[TENANT] && isManagedAzureProfile(env[PROFILE], env[MANAGED_PROFILE]))) {
     // A configured installation can be upgraded without an interactive prompt.
-    await checkConnection(env);
-    await installFiles(args[1] ?? "main", process.env);
+    await checkConnection(env, { progress: withProgress });
+    await withProgress("Installing the PostgreSQL plugin", () => installFiles(args[1] ?? "main", process.env));
     console.log("Relay PostgreSQL connection verified. Reload extensions in a running session, or open Copilot.");
     return;
   }
@@ -184,12 +186,11 @@ async function main() {
       values[MANAGED_PROFILE] = values[PROFILE];
     }
     const updated = setConfig(text, values);
-    console.log("Checking the PostgreSQL connection. Azure CLI may take several minutes on a busy machine.");
-    await checkConnection({ ...env, ...values }, { signal: abort.signal });
+    await checkConnection({ ...env, ...values }, { signal: abort.signal, progress: withProgress });
     abort.signal.throwIfAborted();
     if (action === "install") {
       console.log("Installing the verified plugin. Let this file-copy step finish before closing the terminal.");
-      await installFiles(args[1] ?? "main", process.env);
+      await withProgress("Installing the PostgreSQL plugin", () => installFiles(args[1] ?? "main", process.env));
     }
     abort.signal.throwIfAborted();
     if (configText(file) !== text) throw new Error("Relay settings changed during setup. The new sign-in was not applied.");

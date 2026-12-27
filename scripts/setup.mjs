@@ -75,7 +75,9 @@ export function validateConnection(env) {
   return options;
 }
 
-export async function checkConnection(env, { getCredentials = createAzureEntraCredentials, connect, signal } = {}) {
+export async function checkConnection(env, {
+  getCredentials = createAzureEntraCredentials, connect, signal, progress = (_label, action) => action(),
+} = {}) {
   signal?.throwIfAborted();
   const options = validateConnection(env);
   const credentials = env.AGENT_RELAY_PG_PASSWORD ? null :
@@ -84,7 +86,9 @@ export async function checkConnection(env, { getCredentials = createAzureEntraCr
   if (credentials) {
     const stopAuthorization = () => { void credentials.close().catch(() => {}); };
     signal?.addEventListener("abort", stopAuthorization, { once: true });
-    try { password = await credentials.get(); }
+    try {
+      password = await progress("Requesting a PostgreSQL token from Azure CLI", () => credentials.get());
+    }
     catch (error) {
       if (error.code === CACHE_ERROR || error.code === SIGN_IN_REQUIRED) {
         throw new Error(`Azure sign-in is missing, expired, or unreadable. In a terminal run: ${REPAIR_COMMAND}`, { cause: error });
@@ -120,11 +124,13 @@ export async function checkConnection(env, { getCredentials = createAzureEntraCr
   signal?.addEventListener("abort", stopConnection, { once: true });
   client.on("error", error => { socketFailure ??= error; });
   try {
-    await client.connect();
-    connected = true;
-    signal?.throwIfAborted();
-    await client.query("SELECT 1");
-    if (socketFailure) throw socketFailure;
+    await progress("Connecting to PostgreSQL and checking database access", async () => {
+      await client.connect();
+      connected = true;
+      signal?.throwIfAborted();
+      await client.query("SELECT 1");
+      if (socketFailure) throw socketFailure;
+    });
   } catch (error) {
     failed = true;
     signal?.throwIfAborted();
