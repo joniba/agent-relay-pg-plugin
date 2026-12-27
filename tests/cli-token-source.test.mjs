@@ -6,7 +6,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createAzureCliTokenSource, resolveAzureCli } from "../credentials/azure/cli-token-source.mjs";
 import { CACHE_ERROR, CACHE_FILE } from "../credentials/azure/windows-cache.mjs";
-import { MANAGED_PROFILE, markManagedAzureProfile } from "../credentials/azure/profile.mjs";
+import { isManagedAzureProfile, MANAGED_PROFILE, managedAzureProfileRoot, markManagedAzureProfile } from "../credentials/azure/profile.mjs";
 
 function harness(options = {}) {
   const child = new EventEmitter();
@@ -208,6 +208,16 @@ test("a recorded managed profile remains protected without the marker file", asy
   await rejected;
   await closing;
   assert.equal(readFileSync(file, "utf8"), "encrypted bytes");
+});
+
+test("a legacy guided profile is recognized under its dedicated root without its marker", t => {
+  const home = mkdtempSync(join(tmpdir(), "relay-legacy-profile-home-"));
+  t.after(() => rmSync(home, { recursive: true }));
+  const root = managedAzureProfileRoot({ COPILOT_HOME: home });
+  const legacy = join(root, "profile-abc123");
+  mkdirSync(legacy, { recursive: true });
+  assert.equal(isManagedAzureProfile(legacy, undefined, process.platform, root), true);
+  assert.equal(isManagedAzureProfile(join(home, "profile-abc123"), undefined, process.platform, root), false);
 });
 
 test("synchronous launcher errors are sanitized without exposing private paths", async () => {

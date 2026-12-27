@@ -28,8 +28,8 @@ It checks the saved account and tests the database connection before saving rela
 Then it uses the core installer to install the plugin without replacing a custom status line.
 
 **Requirements:** Node 22.5+, Git, Azure CLI for Azure sign-in, and an existing reachable
-PostgreSQL database. If you already use a database password, `install` reads it from the existing
-configuration or environment and does not open Azure sign-in.
+PostgreSQL database. If you already use a database password, `install` reads it from the saved
+configuration and does not open Azure sign-in. For environment-only automation use the manual path.
 
 ### Check or recover a connection
 
@@ -62,6 +62,9 @@ The optional manual path is to install with the core installer and supply the fo
 settings in `<COPILOT_HOME>/extensions/agent-relay/plugins/agent-relay-pg/.env` or the process
 environment. For Azure, the guided installer is preferred: it records the expected login
 and keeps it separate from other Azure CLI use.
+
+Guided install and repair verify the database settings they will leave on disk. Unset conflicting
+shell overrides before running them. `doctor` checks the effective configuration in its current shell.
 
 ```ini
 AGENT_RELAY_PG_HOST="pg-agent-relay-<unique>.postgres.database.azure.com"

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { parseEnv } from "node:util";
-import { assertExpectedLogin, checkConnection, setConfig } from "../scripts/setup.mjs";
+import { assertExpectedLogin, assertSavedConnection, checkConnection, setConfig } from "../scripts/setup.mjs";
 import { CACHE_FILE } from "../credentials/azure/windows-cache.mjs";
 
 test("saving setup preserves unrelated settings and quotes the guest database role", () => {
@@ -13,6 +13,14 @@ test("saving setup preserves unrelated settings and quotes the guest database ro
   const after = setConfig(original, { AZURE_CONFIG_DIR: String.raw`C:\new profile`, AGENT_RELAY_PG_USER: "test#EXT#@example.invalid" });
   assert.deepEqual(parseEnv(after), {
     UNRELATED: "a#b", AZURE_CONFIG_DIR: String.raw`C:\new profile`, AGENT_RELAY_PG_USER: "test#EXT#@example.invalid",
+  });
+
+  test("guided verification rejects temporary database targets and empty overrides without printing their values", () => {
+    const saved = { AGENT_RELAY_PG_HOST: "saved.example.invalid", AGENT_RELAY_PG_PASSWORD: "saved-fixture-password" };
+    assert.throws(() => assertSavedConnection(saved, { AGENT_RELAY_PG_HOST: "" }), /AGENT_RELAY_PG_HOST/);
+    assert.throws(() => assertSavedConnection(saved, { AGENT_RELAY_PG_PASSWORD: "secret-fixture-override" }), error =>
+      /AGENT_RELAY_PG_PASSWORD/.test(error.message) && !error.message.includes("secret-fixture-override"));
+    assert.doesNotThrow(() => assertSavedConnection(saved, { AGENT_RELAY_PG_HOST: saved.AGENT_RELAY_PG_HOST }));
   });
   assert.match(after, /# retained/);
   assert.equal(after.match(/^AZURE_CONFIG_DIR=/gm).length, 1);

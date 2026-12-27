@@ -1,7 +1,9 @@
 const driverKeys = {
   PGOPTIONS: "options", PGAPPNAME: "application_name", PGCLIENT_ENCODING: "client_encoding",
-  PGSSLNEGOTIATION: "sslnegotiation", PGREPLICATION: "replication", PGBINARY: "binary",
+  PGSSLNEGOTIATION: "sslnegotiation", PGREPLICATION: "replication",
 };
+
+export const driverEnvironmentKeys = Object.keys(driverKeys);
 
 export function driverOptions(env) {
   return Object.fromEntries(Object.entries(driverKeys)

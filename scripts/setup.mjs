@@ -2,7 +2,7 @@ import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { parseEnv } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
-import { connectionOptions, driverOptions } from "../connection-options.mjs";
+import { connectionOptions, driverEnvironmentKeys, driverOptions } from "../connection-options.mjs";
 import { createAzureEntraCredentials } from "../credentials/azure/index.mjs";
 import { CACHE_ERROR, CACHE_FILE } from "../credentials/azure/windows-cache.mjs";
 import { SIGN_IN_REQUIRED, WRONG_ACCOUNT } from "../credentials/azure/cli-token-source.mjs";
@@ -12,6 +12,14 @@ export const ACCOUNT = "AGENT_RELAY_AZURE_ACCOUNT";
 export const TENANT = "AGENT_RELAY_AZURE_TENANT";
 export const PROFILE = "AZURE_CONFIG_DIR";
 export const CONNECTION = ["AGENT_RELAY_PG_HOST", "AGENT_RELAY_PG_USER", "AGENT_RELAY_PG_DB"];
+
+export function assertSavedConnection(supplied, shell) {
+  const keys = [...CONNECTION, "AGENT_RELAY_PG_PORT", "AGENT_RELAY_PG_SSL", "AGENT_RELAY_PG_PASSWORD", ...driverEnvironmentKeys];
+  const overrides = keys.filter(key => Object.hasOwn(shell, key) && shell[key] !== supplied[key]);
+  if (overrides.length) {
+    throw new Error(`Guided setup verifies the saved database settings. Unset these temporary shell overrides first: ${overrides.join(", ")}.`);
+  }
+}
 
 export function configText(file) {
   try { return readFileSync(file, "utf8"); }
@@ -71,6 +79,10 @@ export function validateConnection(env) {
   if (!Number.isInteger(options.port) || options.port < 1 || options.port > 65535) {
     throw new Error("AGENT_RELAY_PG_PORT must be a valid TCP port.");
   }
+  if (env.PGSSLNEGOTIATION && !["postgres", "direct"].includes(env.PGSSLNEGOTIATION)) {
+    throw new Error("PGSSLNEGOTIATION must be postgres or direct.");
+  }
+  if (env.PGSSLNEGOTIATION === "direct" && !options.ssl) throw new Error("Direct PostgreSQL TLS negotiation requires TLS.");
   if (!env.AGENT_RELAY_PG_PASSWORD && !options.ssl) throw new Error("Azure Relay authentication requires TLS.");
   return options;
 }

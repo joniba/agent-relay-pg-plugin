@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { accessSync, constants, readFileSync, statSync } from "node:fs";
 import { posix, win32 } from "node:path";
 import { CACHE_ERROR, assertNotEmptyWindowsCache, cacheError, stageWindowsCache } from "./windows-cache.mjs";
-import { isManagedAzureProfile, MANAGED_PROFILE, REPAIR_COMMAND } from "./profile.mjs";
+import { isManagedAzureProfile, MANAGED_PROFILE, managedAzureProfileRoot, REPAIR_COMMAND } from "./profile.mjs";
 
 export const AUTHORIZATION_TIMEOUT_MS = 180_000;
 export const SIGN_IN_REQUIRED = "AGENT_RELAY_AUTH_SIGN_IN";
@@ -145,7 +145,7 @@ export function createAzureCliTokenSource({
   spawnProcess = spawn,
   platform = process.platform,
   managed = isManagedAzureProfile(getEnvValue(env, "AZURE_CONFIG_DIR", platform === "win32"),
-    getEnvValue(env, MANAGED_PROFILE, platform === "win32"), platform),
+    getEnvValue(env, MANAGED_PROFILE, platform === "win32"), platform, managedAzureProfileRoot(env)),
 } = {}) {
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
     throw new Error("Azure authorization requires a positive timeout");

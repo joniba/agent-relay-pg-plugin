@@ -1,5 +1,6 @@
-import { readFileSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
 
 export const REPAIR_COMMAND = "npx --yes github:joniba/agent-relay-pg-plugin#main repair";
 export const MANAGED_PROFILE = "AGENT_RELAY_AZURE_MANAGED_PROFILE";
@@ -10,10 +11,22 @@ export function markManagedAzureProfile(profile) {
   writeFileSync(join(profile, MARKER), VERSION, { flag: "wx", mode: 0o600 });
 }
 
-export function isManagedAzureProfile(profile, recordedProfile, platform = process.platform) {
+export function managedAzureProfileRoot(env = process.env) {
+  return join(env.COPILOT_HOME || join(homedir(), ".copilot"), "agent-relay-pg-auth");
+}
+
+export function isManagedAzureProfile(profile, recordedProfile, platform = process.platform, root = managedAzureProfileRoot()) {
   if (!profile) return false;
-  const canonical = path => platform === "win32" ? resolve(path).toLowerCase() : resolve(path);
-  if (recordedProfile && canonical(profile) === canonical(recordedProfile)) return true;
+  const canonical = path => {
+    const absolute = resolve(path);
+    let resolved;
+    try { resolved = realpathSync.native(absolute); }
+    catch (error) { if (error.code !== "ENOENT") throw error; resolved = absolute; }
+    return platform === "win32" ? resolved.toLowerCase() : resolved;
+  };
+  const actual = canonical(profile);
+  if (recordedProfile && actual === canonical(recordedProfile)) return true;
+  if (dirname(actual) === canonical(root) && /^profile-[a-z0-9]{6}$/i.test(basename(actual))) return true;
   // Recognize profiles created by the earlier repair command as well.
   try { return readFileSync(join(resolve(profile), MARKER), "utf8") === VERSION; }
   catch (error) { if (error.code !== "ENOENT") throw error; return false; }
