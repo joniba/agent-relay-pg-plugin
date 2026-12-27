@@ -4,9 +4,9 @@ import { parseEnv } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 import { connectionOptions, driverEnvironmentKeys, driverOptions } from "../connection-options.mjs";
 import { createAzureEntraCredentials } from "../credentials/azure/index.mjs";
-import { CACHE_ERROR, CACHE_FILE } from "../credentials/azure/windows-cache.mjs";
+import { CACHE_FILE } from "../credentials/azure/windows-cache.mjs";
 import { SIGN_IN_REQUIRED, WRONG_ACCOUNT } from "../credentials/azure/cli-token-source.mjs";
-import { REPAIR_COMMAND } from "../credentials/azure/profile.mjs";
+import { CACHE_ERROR, REPAIR_COMMAND } from "../credentials/azure/profile.mjs";
 
 export const ACCOUNT = "AGENT_RELAY_AZURE_ACCOUNT";
 export const TENANT = "AGENT_RELAY_AZURE_TENANT";
@@ -15,7 +15,7 @@ export const CONNECTION = ["AGENT_RELAY_PG_HOST", "AGENT_RELAY_PG_USER", "AGENT_
 
 export function isQualifiedPath(path, platform = process.platform) {
   return platform === "win32"
-    ? /^(?:[a-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+(?:[\\/]|$))/i.test(path)
+    ? /^(?:[a-z]:[\\/]|[\\/]{2}(?![.?][\\/])[^\\/]+[\\/][^\\/]+(?:[\\/]|$))/i.test(path)
     : isAbsolute(path);
 }
 

@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { parseEnv } from "node:util";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -40,11 +40,14 @@ export function loadEnvFile({ env = process.env, baseDir } = {}) {
   return { path: file.path, applied };
 }
 
-export function resolvePluginConfig({ env = process.env, baseDir, platform = process.platform } = {}) {
-  const normalize = values => Object.fromEntries(Object.entries(values)
+export function normalizePluginEnv(values = process.env, platform = process.platform) {
+  return Object.fromEntries(Object.entries(values)
     .filter(([, value]) => value !== undefined)
     .map(([key, value]) => [platform === "win32" ? key.toUpperCase() : key, value]));
-  const shell = normalize(env);
+}
+
+export function resolvePluginConfig({ env = process.env, baseDir, platform = process.platform, strict = false } = {}) {
+  const shell = normalizePluginEnv(env, platform);
   const here = baseDir ?? dirname(fileURLToPath(import.meta.url));
   const candidates = [
     shell.AGENT_RELAY_ENV_FILE,
@@ -56,9 +59,11 @@ export function resolvePluginConfig({ env = process.env, baseDir, platform = pro
     if (!existsSync(path)) continue;
     let text, values;
     try {
+      if (strict && !statSync(path).isFile()) throw new Error("not a regular file");
       text = readFileSync(path, "utf8");
-      values = normalize(parseEnv(text));
+      values = normalizePluginEnv(parseEnv(text), platform);
     } catch {
+      if (strict) throw new Error("Relay settings must be a readable regular file.");
       continue; // unparsable file — skip rather than crash the entry
     }
     return { file: { path, text, values }, effective: { ...values, ...shell }, shell };

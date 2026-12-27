@@ -1,17 +1,9 @@
 import { copyFileSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { REPAIR_COMMAND } from "./profile.mjs";
+import { cacheError } from "./profile.mjs";
 import { replaceFile } from "../../replace-file.mjs";
 
 export const CACHE_FILE = "msal_token_cache.bin";
-export const CACHE_ERROR = "AGENT_RELAY_AUTH_CACHE";
-
-export function cacheError() {
-  return Object.assign(new Error(`The Agent Relay Azure sign-in cache is missing or unreadable. In a terminal run: ${REPAIR_COMMAND}`), {
-    code: CACHE_ERROR,
-    retryable: false,
-  });
-}
 
 export function assertNotEmptyWindowsCache(profile) {
   const info = statSync(join(resolve(profile), CACHE_FILE), { throwIfNoEntry: false });

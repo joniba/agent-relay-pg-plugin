@@ -4,8 +4,16 @@ import { basename, dirname, join, resolve } from "node:path";
 
 export const REPAIR_COMMAND = "npx --yes github:joniba/agent-relay-pg-plugin#main repair";
 export const MANAGED_PROFILE = "AGENT_RELAY_AZURE_MANAGED_PROFILE";
+export const CACHE_ERROR = "AGENT_RELAY_AUTH_CACHE";
 const MARKER = ".agent-relay-azure-profile";
 const VERSION = "agent-relay-pg profile v1\n";
+
+export function cacheError() {
+  return Object.assign(new Error(`The Agent Relay Azure sign-in cache is missing or unreadable. In a terminal run: ${REPAIR_COMMAND}`), {
+    code: CACHE_ERROR,
+    retryable: false,
+  });
+}
 
 export function markManagedAzureProfile(profile) {
   writeFileSync(join(profile, MARKER), VERSION, { flag: "wx", mode: 0o600 });
@@ -30,7 +38,7 @@ export function isManagedAzureProfile(profile, recordedProfile, platform = proce
   // Recognize profiles created by the earlier repair command as well.
   try { return readFileSync(join(resolve(profile), MARKER), "utf8") === VERSION; }
   catch (error) {
-    if (!["ENOENT", "ENOTDIR", "EACCES", "EPERM"].includes(error.code)) throw error;
-    return false;
+    if (["ENOENT", "ENOTDIR"].includes(error.code)) return false;
+    throw cacheError();
   }
 }

@@ -1,6 +1,5 @@
 import { createAzureCliTokenSource, AUTHORIZATION_TIMEOUT_MS, SIGN_IN_REQUIRED, WRONG_ACCOUNT } from "./cli-token-source.mjs";
-import { CACHE_ERROR } from "./windows-cache.mjs";
-import { isManagedAzureProfile, MANAGED_PROFILE, managedAzureProfileRoot } from "./profile.mjs";
+import { CACHE_ERROR, isManagedAzureProfile, MANAGED_PROFILE, managedAzureProfileRoot } from "./profile.mjs";
 
 function authorizationFailureReason(error) {
   if (error?.code === CACHE_ERROR) return "Azure sign-in cache missing or unreadable; run the PostgreSQL plugin's repair command";

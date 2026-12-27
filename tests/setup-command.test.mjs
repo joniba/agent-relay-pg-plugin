@@ -29,9 +29,12 @@ test("downloaded doctor checks the ESM driver from the installed plugin", async 
     env: { ...env, COPILOT_HOME: home }, timeout: 60_000,
   });
   await assert.rejects(run(), error => error.code === 1 && /missing or incomplete/.test(error.stderr));
-  await writeFile(join(pg, "index.mjs"), `export default { Client: class {
+  const driver = `class Client {
     on() {} async connect() {} async query(sql) { if (sql !== "SELECT 1") throw Error("Unexpected diagnostic query"); }
     async end() {}
-  } };`);
+  }`;
+  await writeFile(join(pg, "index.mjs"), `${driver}\nexport default { Client };`);
+  await assert.rejects(run(), error => error.code === 1 && /missing or incomplete/.test(error.stderr));
+  await writeFile(join(pg, "index.mjs"), `${driver}\nexport default { Client, Pool: class {} };`);
   assert.match((await run()).stdout, /connection verified/);
 });

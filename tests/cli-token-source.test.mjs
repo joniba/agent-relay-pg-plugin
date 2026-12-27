@@ -5,8 +5,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createAzureCliTokenSource, resolveAzureCli } from "../credentials/azure/cli-token-source.mjs";
-import { CACHE_ERROR, CACHE_FILE } from "../credentials/azure/windows-cache.mjs";
-import { isManagedAzureProfile, MANAGED_PROFILE, managedAzureProfileRoot, markManagedAzureProfile } from "../credentials/azure/profile.mjs";
+import { CACHE_FILE } from "../credentials/azure/windows-cache.mjs";
+import { CACHE_ERROR, isManagedAzureProfile, MANAGED_PROFILE, managedAzureProfileRoot, markManagedAzureProfile } from "../credentials/azure/profile.mjs";
 
 function harness(options = {}) {
   const child = new EventEmitter();

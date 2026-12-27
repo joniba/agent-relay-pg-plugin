@@ -5,11 +5,12 @@ import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
+import { parseEnv } from "node:util";
 import { pathToFileURL } from "node:url";
 import { resolveAzureCli } from "../credentials/azure/cli-token-source.mjs";
 import { isManagedAzureProfile, MANAGED_PROFILE, managedAzureProfileRoot, markManagedAzureProfile } from "../credentials/azure/profile.mjs";
 import { replaceFile } from "../replace-file.mjs";
-import { resolvePluginConfig } from "../env-file.mjs";
+import { normalizePluginEnv, resolvePluginConfig } from "../env-file.mjs";
 import { withProgress } from "./progress.mjs";
 import { ACCOUNT, TENANT, PROFILE, CONNECTION, assertExpectedLogin, assertSavedConnection, checkConnection, configText, isQualifiedPath, rememberedIdentity, setConfig, validateConnection } from "./setup.mjs";
 
@@ -35,7 +36,8 @@ async function installedDriver(plugin) {
     const pkg = JSON.parse(configText(installedPackage));
     if (pkg.name !== "agent-relay-pg") return null;
     const entry = pkg.agentRelay?.entry || pkg.main || "index.mjs";
-    if (typeof entry !== "string" || isAbsolute(entry) || entry.split(/[\\/]/).includes("..") ||
+    if (typeof entry !== "string" || isAbsolute(entry) ||
+        relative(join(plugin, "index.mjs"), resolve(plugin, entry)) !== "" ||
         !statSync(join(plugin, entry)).isFile()) return null;
     const require = createRequire(installedPackage);
     const driverPackage = require.resolve("pg/package.json");
@@ -46,8 +48,8 @@ async function installedDriver(plugin) {
     const driverFile = typeof entrypoints === "string" ? entrypoints : entrypoints?.import ?? entrypoints?.default ?? driverManifest.main;
     if (typeof driverFile !== "string" || isAbsolute(driverFile) || driverFile.split(/[\\/]/).includes("..")) return null;
     const { default: driver } = await import(pathToFileURL(join(driverRoot, driverFile)).href);
-    const { Client } = driver ?? {};
-    return typeof Client === "function" ? options => new Client(options) : null;
+    const { Client, Pool } = driver ?? {};
+    return typeof Client === "function" && typeof Pool === "function" ? options => new Client(options) : null;
   } catch (error) {
     if (["ENOENT", "MODULE_NOT_FOUND", "ERR_MODULE_NOT_FOUND"].includes(error.code) || error instanceof SyntaxError) return null;
     throw error;
@@ -119,7 +121,7 @@ async function main() {
   const home = process.env.COPILOT_HOME || join(homedir(), ".copilot");
   if (!isQualifiedPath(home)) throw new Error("COPILOT_HOME must be a fully qualified path.");
   const plugin = join(home, "extensions", "agent-relay", "plugins", "agent-relay-pg");
-  const { file: found, effective: env, shell } = resolvePluginConfig({ baseDir: plugin });
+  const shell = normalizePluginEnv();
   const pluginsDir = dirname(plugin);
   if (shell.AGENT_RELAY_PLUGINS?.trim() || (shell.AGENT_RELAY_PLUGIN_DIR &&
       (!isQualifiedPath(shell.AGENT_RELAY_PLUGIN_DIR) || relative(pluginsDir, resolve(shell.AGENT_RELAY_PLUGIN_DIR)) !== ""))) {
@@ -128,9 +130,17 @@ async function main() {
   if (shell.AGENT_RELAY_ENV_FILE && !isQualifiedPath(shell.AGENT_RELAY_ENV_FILE)) {
     throw new Error("Set AGENT_RELAY_ENV_FILE to a fully qualified path so the terminal and Copilot use the same file.");
   }
+  const readSettings = () => resolvePluginConfig({ env: shell, baseDir: plugin, strict: true });
+  const { file: found, effective: env } = readSettings();
   const file = found?.path || shell.AGENT_RELAY_ENV_FILE || join(plugin, ".env");
-  const text = found?.text ?? configText(file);
+  const text = found?.text ?? "";
   const saved = found?.values ?? {};
+  const assertSettingsUnchanged = () => {
+    const current = readSettings().file;
+    if (current?.path !== found?.path || current?.text !== found?.text || (!found && existsSync(file))) {
+      throw new Error("Relay settings changed during setup. No new settings were saved.");
+    }
+  };
   if (action === "install") assertRetainedConfig(plugin, file);
   const connect = action === "install" ? undefined : await installedDriver(plugin);
   if (action !== "install" && !connect) throw new Error("The PostgreSQL plugin is missing or incomplete. Run install.");
@@ -150,6 +160,7 @@ async function main() {
     await checkConnection(env, { progress: withProgress });
     console.log("PostgreSQL connection verified.");
     await withProgress("Installing the PostgreSQL plugin", () => installFiles(args[1] ?? "main", process.env));
+    assertSettingsUnchanged();
     console.log("Plugin installation complete. Reload extensions in a running session, or open Copilot.");
     return;
   }
@@ -207,7 +218,7 @@ async function main() {
     }
     const updated = setConfig(text, values);
     const progress = (label, action) => withProgress(label, action, { signal: abort.signal });
-    await checkConnection({ ...proposed, ...values, ...shell }, { connect, signal: abort.signal, progress });
+    await checkConnection({ ...normalizePluginEnv(parseEnv(updated)), ...shell }, { connect, signal: abort.signal, progress });
     abort.signal.throwIfAborted();
     console.log("PostgreSQL connection verified.");
     if (action === "install") {
@@ -217,10 +228,7 @@ async function main() {
       });
     }
     abort.signal.throwIfAborted();
-    const current = resolvePluginConfig({ baseDir: plugin }).file;
-    if (relative(file, current?.path || file) !== "" || configText(file) !== text) {
-      throw new Error("Relay settings changed during setup. The new sign-in was not applied.");
-    }
+    assertSettingsUnchanged();
     replaceFile(file, updated);
     savedProfile = true;
     console.log("Relay settings saved. Reload extensions in any affected session, one session at a time.");

@@ -49,6 +49,7 @@ test("Windows setup accepts drive and UNC paths, not paths tied to the current d
   assert.equal(isQualifiedPath(String.raw`\\fixture\share\relay.env`, "win32"), true);
   assert.equal(isQualifiedPath(String.raw`\fixture\relay.env`, "win32"), false);
   assert.equal(isQualifiedPath(String.raw`C:relay.env`, "win32"), false);
+  assert.equal(isQualifiedPath(String.raw`\\.\pipe\fixture`, "win32"), false);
 });
 
 test("doctor gives the repair command for a cache failure without touching PostgreSQL", async () => {
