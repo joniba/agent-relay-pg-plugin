@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { parseEnv } from "node:util";
-import { assertExpectedLogin, assertSavedConnection, checkConnection, setConfig } from "../scripts/setup.mjs";
+import { assertExpectedLogin, assertSavedConnection, checkConnection, isQualifiedPath, setConfig } from "../scripts/setup.mjs";
 import { CACHE_FILE } from "../credentials/azure/windows-cache.mjs";
 
 test("saving setup preserves unrelated settings and quotes the guest database role", () => {
@@ -42,6 +42,13 @@ test("setup refuses the wrong account or tenant and only accepts the expected sa
   if (process.platform === "win32") assert.throws(() => assertExpectedLogin(profile, account, tenant), /encrypted sign-in cache/);
   writeFileSync(join(profile, CACHE_FILE), "test encrypted bytes");
   assert.doesNotThrow(() => assertExpectedLogin(profile, account, tenant));
+});
+
+test("Windows setup accepts drive and UNC paths, not paths tied to the current drive", () => {
+  assert.equal(isQualifiedPath(String.raw`C:\fixture\relay.env`, "win32"), true);
+  assert.equal(isQualifiedPath(String.raw`\\fixture\share\relay.env`, "win32"), true);
+  assert.equal(isQualifiedPath(String.raw`\fixture\relay.env`, "win32"), false);
+  assert.equal(isQualifiedPath(String.raw`C:relay.env`, "win32"), false);
 });
 
 test("doctor gives the repair command for a cache failure without touching PostgreSQL", async () => {

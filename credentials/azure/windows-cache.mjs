@@ -31,7 +31,12 @@ function readOptional(path) {
 export function stageWindowsCache(profile) {
   profile = resolve(profile);
   const target = join(profile, CACHE_FILE);
-  const original = readOptional(target);
+  let original;
+  try { original = readOptional(target); }
+  catch (error) {
+    if (!["ENOTDIR", "EISDIR", "EACCES", "EPERM"].includes(error.code)) throw error;
+    throw cacheError();
+  }
   if (!original?.length) throw cacheError();
   const dir = mkdtempSync(join(profile, ".relay-auth-"));
   const staged = join(dir, CACHE_FILE);

@@ -21,7 +21,7 @@ export function isManagedAzureProfile(profile, recordedProfile, platform = proce
     const absolute = resolve(path);
     let resolved;
     try { resolved = realpathSync.native(absolute); }
-    catch (error) { if (error.code !== "ENOENT") throw error; resolved = absolute; }
+    catch { resolved = absolute; }
     return platform === "win32" ? resolved.toLowerCase() : resolved;
   };
   const actual = canonical(profile);
@@ -29,5 +29,8 @@ export function isManagedAzureProfile(profile, recordedProfile, platform = proce
   if (dirname(actual) === canonical(root) && /^profile-[a-z0-9]{6}$/i.test(basename(actual))) return true;
   // Recognize profiles created by the earlier repair command as well.
   try { return readFileSync(join(resolve(profile), MARKER), "utf8") === VERSION; }
-  catch (error) { if (error.code !== "ENOENT") throw error; return false; }
+  catch (error) {
+    if (!["ENOENT", "ENOTDIR", "EACCES", "EPERM"].includes(error.code)) throw error;
+    return false;
+  }
 }

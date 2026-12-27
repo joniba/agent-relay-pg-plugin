@@ -65,6 +65,9 @@ and keeps it separate from other Azure CLI use.
 
 Guided install and repair verify the database settings they will leave on disk. Unset conflicting
 shell overrides before running them. `doctor` checks the effective configuration in its current shell.
+When using `AGENT_RELAY_ENV_FILE`, give the guided commands a fully qualified path.
+The relay expects normal PostgreSQL result decoding; a `PGBINARY` entry in the plugin's `.env`
+is not supported.
 
 ```ini
 AGENT_RELAY_PG_HOST="pg-agent-relay-<unique>.postgres.database.azure.com"

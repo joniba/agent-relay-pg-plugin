@@ -1,5 +1,5 @@
 import { readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { parseEnv } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 import { connectionOptions, driverEnvironmentKeys, driverOptions } from "../connection-options.mjs";
@@ -12,6 +12,12 @@ export const ACCOUNT = "AGENT_RELAY_AZURE_ACCOUNT";
 export const TENANT = "AGENT_RELAY_AZURE_TENANT";
 export const PROFILE = "AZURE_CONFIG_DIR";
 export const CONNECTION = ["AGENT_RELAY_PG_HOST", "AGENT_RELAY_PG_USER", "AGENT_RELAY_PG_DB"];
+
+export function isQualifiedPath(path, platform = process.platform) {
+  return platform === "win32"
+    ? /^(?:[a-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+(?:[\\/]|$))/i.test(path)
+    : isAbsolute(path);
+}
 
 export function assertSavedConnection(supplied, shell) {
   const keys = [...CONNECTION, "AGENT_RELAY_PG_PORT", "AGENT_RELAY_PG_SSL", "AGENT_RELAY_PG_PASSWORD", ...driverEnvironmentKeys];
