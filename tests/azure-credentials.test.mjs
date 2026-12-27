@@ -1,10 +1,31 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { markManagedAzureProfile } from "../credentials/azure/profile.mjs";
 
 import {
   createAzureEntraCredentials,
   PG_AAD_SCOPE,
 } from "../credentials/azure/credentials.mjs";
+
+test("a verified sign-in failure stops repeated work only for the selected managed profile", async t => {
+  const profile = mkdtempSync(join(tmpdir(), "relay-managed-profile-"));
+  t.after(() => rmSync(profile, { recursive: true }));
+  markManagedAzureProfile(profile);
+  for (const managed of [true, false]) {
+    let attempts = 0;
+    const error = Object.assign(new Error("sign-in required"), { code: "AGENT_RELAY_AUTH_SIGN_IN" });
+    const creds = createAzureEntraCredentials({
+      env: managed ? { AZURE_CONFIG_DIR: profile } : { AGENT_RELAY_AZURE_ACCOUNT: "test@example.invalid" },
+      credential: { async getToken() { attempts++; throw error; } },
+    });
+    await assert.rejects(creds.get(), /sign-in required/);
+    await assert.rejects(creds.get(), /sign-in required/);
+    assert.equal(attempts, managed ? 1 : 2);
+  }
+});
 
 // A fake Azure TokenCredential — records the scope it was asked for and returns
 // a canned token. No network, no @azure/identity needed (we inject this).

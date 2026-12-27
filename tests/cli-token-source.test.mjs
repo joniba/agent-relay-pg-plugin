@@ -1,10 +1,12 @@
 import { EventEmitter } from "node:events";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createAzureCliTokenSource, resolveAzureCli } from "../credentials/azure/cli-token-source.mjs";
+import { CACHE_ERROR, CACHE_FILE } from "../credentials/azure/windows-cache.mjs";
+import { markManagedAzureProfile } from "../credentials/azure/profile.mjs";
 
 function harness(options = {}) {
   const child = new EventEmitter();
@@ -112,6 +114,79 @@ test("normalizes only legacy trace attribution in the child environment", async 
   assert.equal(env.AZURE_CORE_COLLECT_TELEMETRY, undefined);
   h.child.emit("close", 1);
   await rejected;
+});
+
+test("a zero-byte Windows cache is classified before launching Azure CLI", async t => {
+  const profile = mkdtempSync(join(tmpdir(), "relay-empty-cache-"));
+  t.after(() => rmSync(profile, { recursive: true }));
+  writeFileSync(join(profile, CACHE_FILE), "");
+  for (const managed of [false, true]) {
+    if (managed) markManagedAzureProfile(profile);
+    const h = harness({ platform: "win32", env: { AZURE_CONFIG_DIR: profile } });
+    await assert.rejects(h.source.getToken("https://example.invalid"), error =>
+      error.code === CACHE_ERROR && error.retryable === false && /repair/.test(error.message));
+    assert.equal(h.launches.length, 0);
+  }
+});
+
+test("an interrupted Windows CLI cache write cannot truncate the working encrypted cache", async t => {
+  const profile = mkdtempSync(join(tmpdir(), "relay-cache-timeout-"));
+  t.after(() => rmSync(profile, { recursive: true }));
+  const working = join(profile, CACHE_FILE);
+  writeFileSync(working, "prior encrypted bytes");
+  markManagedAzureProfile(profile);
+  const before = readdirSync(profile);
+  const h = harness({ platform: "win32", env: { AZURE_CONFIG_DIR: profile }, timeoutMs: 15 });
+  const pending = h.source.getToken("https://example.invalid");
+  const rejected = assert.rejects(pending, /exceeded/);
+  const childProfile = h.launches[0][2].env.AZURE_CONFIG_DIR;
+  assert.notEqual(childProfile, profile);
+  writeFileSync(join(childProfile, CACHE_FILE), "");
+  await h.killed;
+  h.child.emit("close", null);
+  await rejected;
+  assert.equal(readFileSync(working, "utf8"), "prior encrypted bytes");
+  assert.deepEqual(readdirSync(profile), before);
+});
+
+test("only a successful Azure CLI response can publish a new encrypted Windows cache", async t => {
+  const profile = mkdtempSync(join(tmpdir(), "relay-cache-refresh-"));
+  t.after(() => rmSync(profile, { recursive: true }));
+  const working = join(profile, CACHE_FILE);
+  writeFileSync(working, "prior encrypted bytes");
+  markManagedAzureProfile(profile);
+  const before = readdirSync(profile);
+  const h = harness({ platform: "win32", env: { AZURE_CONFIG_DIR: profile } });
+  const pending = h.source.getToken("https://example.invalid");
+  const childProfile = h.launches[0][2].env.AZURE_CONFIG_DIR;
+  writeFileSync(join(childProfile, CACHE_FILE), "updated encrypted bytes");
+  h.child.stdout.emit("data", JSON.stringify({ accessToken: "test-token", expires_on: Date.now() / 1000 + 3600 }));
+  h.child.emit("close", 0);
+  assert.equal((await pending).token, "test-token");
+  assert.equal(readFileSync(working, "utf8"), "updated encrypted bytes");
+  assert.deepEqual(readdirSync(profile), before);
+});
+
+test("Azure cache decryption failure is terminal and never echoes command output", async () => {
+  const h = harness();
+  const pending = h.source.getToken("https://example.invalid");
+  const rejected = assert.rejects(pending, error =>
+    error.code === CACHE_ERROR && error.retryable === false && !error.message.includes("private-value"));
+  h.child.stderr.emit("data", "PersistenceDecryptionError: [WinError 87] private-value");
+  h.child.emit("close", 1);
+  await rejected;
+});
+
+test("a saved account does not turn an ordinary profile override into a managed profile", async t => {
+  const profile = mkdtempSync(join(tmpdir(), "relay-legacy-cache-"));
+  t.after(() => rmSync(profile, { recursive: true }));
+  writeFileSync(join(profile, CACHE_FILE), "encrypted bytes");
+  const h = harness({ platform: "win32", env: { AZURE_CONFIG_DIR: profile, AGENT_RELAY_AZURE_ACCOUNT: "test@example.invalid" } });
+  const pending = h.source.getToken("https://example.invalid");
+  assert.equal(h.launches[0][2].env.AZURE_CONFIG_DIR, profile);
+  h.child.stdout.emit("data", JSON.stringify({ accessToken: "test-token", expires_on: Date.now() / 1000 + 3600 }));
+  h.child.emit("close", 0);
+  assert.equal((await pending).token, "test-token");
 });
 
 test("synchronous launcher errors are sanitized without exposing private paths", async () => {
@@ -234,7 +309,7 @@ test("AADSTS50020 and sign-in-required errors are non-retryable and telemetry is
   const p2 = h2.source.getToken("https://example.invalid/.default");
   const r2 = assert.rejects(
     p2,
-    err => /run 'az login'/.test(err.message) && err.retryable === false,
+    err => /'az login' required.*#main repair/.test(err.message) && err.retryable === false,
   );
   h2.child.stderr.emit("data", "ERROR: Please run 'az login' to setup account.");
   h2.child.emit("close", 1);

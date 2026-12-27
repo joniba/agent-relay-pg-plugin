@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 
-import { loadEnvFile } from "../env-file.mjs";
+import { loadEnvFile, resolvePluginConfig } from "../env-file.mjs";
 
 function tmp() {
   return mkdtempSync(join(tmpdir(), "agent-relay-env-"));
@@ -100,4 +100,15 @@ test("a double-quoted value containing '#' is preserved (Entra guest UPN)", () =
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("runtime and setup find the same fallback file and honor Windows shell override casing", t => {
+  const dir = tmp();
+  t.after(() => rmSync(dir, { recursive: true }));
+  writeFileSync(join(dir, ".env"), "AGENT_RELAY_PG_HOST=from-file\n");
+  const env = { agent_relay_pg_host: "from-shell", agent_relay_env_file: join(dir, "missing.env") };
+  const config = resolvePluginConfig({ env, baseDir: dir, platform: "win32" });
+  assert.equal(config.file.path, join(dir, ".env"));
+  assert.equal(config.effective.AGENT_RELAY_PG_HOST, "from-shell");
+  assert.equal(env.AGENT_RELAY_PG_HOST, undefined);
 });

@@ -1,6 +1,9 @@
-import { createAzureCliTokenSource, AUTHORIZATION_TIMEOUT_MS } from "./cli-token-source.mjs";
+import { createAzureCliTokenSource, AUTHORIZATION_TIMEOUT_MS, SIGN_IN_REQUIRED, WRONG_ACCOUNT } from "./cli-token-source.mjs";
+import { CACHE_ERROR } from "./windows-cache.mjs";
+import { isManagedAzureProfile } from "./profile.mjs";
 
 function authorizationFailureReason(error) {
+  if (error?.code === CACHE_ERROR) return "Azure sign-in cache missing or unreadable; run the PostgreSQL plugin's repair command";
   const message = String(error?.message ?? "");
   const aad = message.match(/\bAADSTS\d+\b/)?.[0];
   if (aad) return aad;
@@ -47,17 +50,21 @@ function authorizationFailureReason(error) {
  */
 export function createAzureEntraCredentials({
   credential, scope = PG_AAD_SCOPE, tenantId, env = process.env,
-  log = () => {}, clock = Date.now, timeoutMs = AUTHORIZATION_TIMEOUT_MS,
+  log = () => {}, clock = Date.now, timeoutMs,
 } = {}) {
-  const source = credential ?? createAzureCliTokenSource({ tenantId, env, log, timeoutMs });
+  const managed = isManagedAzureProfile(env.AZURE_CONFIG_DIR);
+  const deadline = timeoutMs ?? (managed && process.platform === "win32" ? 300_000 : AUTHORIZATION_TIMEOUT_MS);
+  const source = credential ?? createAzureCliTokenSource({ tenantId, env, log, timeoutMs: deadline, managed });
   let cached = null;
   let acquiring = null;
   let closed = false;
   let closing = null;
+  let needsRepair = null;
 
   return {
     async get() {
       if (closed) throw new Error("Azure authorization provider is closed");
+      if (needsRepair) throw needsRepair;
       if (cached && cached.expiresOnTimestamp > clock() + 300_000) {
         log(`authorization cache hit remaining_ms=${cached.expiresOnTimestamp - clock()}`, { level: "debug" });
         return cached.token;
@@ -81,6 +88,9 @@ export function createAzureEntraCredentials({
             log(`authorization acquired elapsed_ms=${clock() - started} cacheable=${!!cached}`);
             return result.token;
           } catch (error) {
+            // Guided repair selects a new profile. Until the session reloads its
+            // configuration, retrying this old profile cannot repair sign-in.
+            if (managed && [CACHE_ERROR, SIGN_IN_REQUIRED, WRONG_ACCOUNT].includes(error?.code)) needsRepair = error;
             log(`authorization request failed elapsed_ms=${clock() - started} reason=${authorizationFailureReason(error)}`, { level: "warning" });
             throw error;
           }

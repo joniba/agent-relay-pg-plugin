@@ -33,29 +33,35 @@ import { fileURLToPath } from "node:url";
  *   and the keys it actually set (gaps it filled), or `null` if no file was found.
  */
 export function loadEnvFile({ env = process.env, baseDir } = {}) {
+  const { file, effective } = resolvePluginConfig({ env, baseDir });
+  if (!file) return null;
+  const applied = Object.keys(file.values).filter(key => env[key] === undefined);
+  for (const key of applied) env[key] = effective[key];
+  return { path: file.path, applied };
+}
+
+export function resolvePluginConfig({ env = process.env, baseDir, platform = process.platform } = {}) {
+  const normalize = values => Object.fromEntries(Object.entries(values)
+    .filter(([, value]) => value !== undefined)
+    .map(([key, value]) => [platform === "win32" ? key.toUpperCase() : key, value]));
+  const shell = normalize(env);
   const here = baseDir ?? dirname(fileURLToPath(import.meta.url));
   const candidates = [
-    env.AGENT_RELAY_ENV_FILE,
+    shell.AGENT_RELAY_ENV_FILE,
     join(here, ".env"),
     resolve(here, "..", ".env"),
   ].filter(Boolean);
 
   for (const path of candidates) {
     if (!existsSync(path)) continue;
-    let parsed;
+    let text, values;
     try {
-      parsed = parseEnv(readFileSync(path, "utf8"));
+      text = readFileSync(path, "utf8");
+      values = normalize(parseEnv(text));
     } catch {
       continue; // unparsable file — skip rather than crash the entry
     }
-    const applied = [];
-    for (const [key, value] of Object.entries(parsed)) {
-      if (env[key] === undefined) {
-        env[key] = value;
-        applied.push(key);
-      }
-    }
-    return { path, applied };
+    return { file: { path, text, values }, effective: { ...values, ...shell }, shell };
   }
-  return null;
+  return { file: null, effective: shell, shell };
 }

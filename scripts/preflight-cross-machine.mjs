@@ -20,6 +20,7 @@ import { fileURLToPath } from "node:url";
 import { realpathSync } from "node:fs";
 
 import createPgPlugin from "../index.mjs";
+import { resolvePluginConfig } from "../env-file.mjs";
 
 export const EXIT = {
   OK: 0,
@@ -75,10 +76,11 @@ export function classify(err, env = process.env) {
       message: `Your Azure token is for the WRONG tenant/account.\n→ Sign in as the provisioned DB admin (AGENT_RELAY_PG_USER='${user}') — e.g. 'az login' into the AZURE_CONFIG_DIR profile as that account. A corp/other-tenant token authenticates to Azure but the database rejects it.\n(${msg})`,
     };
   }
-  if (/Run 'az login'|az login|AzureCliCredential|CredentialUnavailable|DefaultAzureCredential|no token|InteractiveBrowser/i.test(msg)) {
+  if (code === "AGENT_RELAY_AUTH_CACHE" || code === "AGENT_RELAY_AUTH_SIGN_IN" ||
+      /Run 'az login'|az login|AzureCliCredential|CredentialUnavailable|DefaultAzureCredential|no token|InteractiveBrowser/i.test(msg)) {
     return {
       code: EXIT.NO_AUTH,
-      message: `Could not mint a Microsoft Entra token (you're not signed in to Azure).\n→ Run 'az login' as the database admin, then re-install.\n(${msg})`,
+      message: `Azure sign-in is missing, expired, or unreadable.\n→ Run: npx --yes github:joniba/agent-relay-pg-plugin#main repair\n(${msg})`,
     };
   }
   if (
@@ -117,10 +119,8 @@ export function classify(err, env = process.env) {
 
 /** Imperative entry: load the installed config, bring the transport up, classify. */
 async function main() {
-  // Importing `../index.mjs` above already populated process.env from the plugin's
-  // own installed `.env` (the plugin owns its config; D7). So we just read it — no
-  // import back into core, no separate env loader.
-  if (!process.env.AGENT_RELAY_PG_HOST) {
+  const { effective: env } = resolvePluginConfig({ baseDir: fileURLToPath(new URL("../", import.meta.url)) });
+  if (!env.AGENT_RELAY_PG_HOST) {
     fail(
       EXIT.OTHER,
       "preflight: AGENT_RELAY_PG_HOST is not set — not a cross-machine (Postgres) config.",
@@ -147,7 +147,7 @@ async function main() {
     } catch {
       /* best-effort */
     }
-    const { code, message } = classify(err);
+    const { code, message } = classify(err, env);
     fail(code, message);
   }
 }

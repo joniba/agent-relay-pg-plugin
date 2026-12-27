@@ -3,13 +3,8 @@ import { hostname } from "node:os";
 import { createPostgresTransport } from "./transport/postgres.mjs";
 import { createEnvPasswordCredentials } from "./credentials/env-password.mjs";
 import { createAzureEntraCredentials } from "./credentials/azure/index.mjs";
-import { loadEnvFile } from "./env-file.mjs";
-
-// The pg-plugin owns ALL its config (D7): load its OWN gitignored `.env` (the pg
-// connection settings) into process.env when this plugin is imported — BEFORE the
-// factory reads them. Core no longer loads any `.env`. Search order:
-// $AGENT_RELAY_ENV_FILE, then `<this-plugin-dir>/.env`. Shell-exported vars win.
-loadEnvFile();
+import { resolvePluginConfig } from "./env-file.mjs";
+import { connectionOptions } from "./connection-options.mjs";
 
 /** Strip control chars from a peer-controlled header field so it can't forge line
  * breaks / framing in the wake prompt. (Self-contained copy — this plugin does not
@@ -38,7 +33,8 @@ function stripControl(s) {
  * @returns {object} a Registration { name, transport, credentials, interceptors }
  */
 export default function createPgPlugin(ctx) {
-  const { env = process.env, log = () => {} } = ctx ?? {};
+  const { env: shell = process.env, log = () => {} } = ctx ?? {};
+  const { effective: env } = resolvePluginConfig({ env: shell });
   // This session's machine label — provided by the PLUGIN (core has no machine
   // concept). Used to stamp outbound provenance and to tag this session's roster row.
   const machine = env.AGENT_RELAY_HOST || hostname();
@@ -48,12 +44,7 @@ export default function createPgPlugin(ctx) {
       id: "postgres",
       create: ({ log } = {}) =>
         createPostgresTransport({
-          host: env.AGENT_RELAY_PG_HOST,
-          user: env.AGENT_RELAY_PG_USER,
-          database: env.AGENT_RELAY_PG_DB,
-          port: env.AGENT_RELAY_PG_PORT ? Number(env.AGENT_RELAY_PG_PORT) : 5432,
-          // TLS on by default (Azure); a local Docker server sets AGENT_RELAY_PG_SSL=false.
-          ssl: env.AGENT_RELAY_PG_SSL === "false" ? false : { rejectUnauthorized: true },
+          ...connectionOptions(env),
           machine,
           log,
         }),
