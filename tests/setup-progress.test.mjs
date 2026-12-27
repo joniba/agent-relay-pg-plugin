@@ -29,3 +29,18 @@ test("a failed operation does not leave a progress timer running", async t => {
   t.mock.timers.tick(60_000);
   assert.deepEqual(lines, ["Signing in..."]);
 });
+
+test("cancellation stops ordinary progress without abandoning an active installation", async t => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const lines = [];
+  const installation = Promise.withResolvers();
+  const abort = new AbortController();
+  const pending = withProgress("Installing", () => installation.promise, {
+    write: line => lines.push(line), signal: abort.signal, cancelMessage: "Waiting for installer cleanup.",
+  });
+  abort.abort();
+  t.mock.timers.tick(60_000);
+  assert.deepEqual(lines, ["Installing...", "Waiting for installer cleanup."]);
+  installation.resolve("finished");
+  assert.equal(await pending, "finished");
+});

@@ -73,6 +73,7 @@ async function login(values, home, env, ask, reserve, signal) {
   console.log(`Azure sign-in: choose ${values[ACCOUNT]} in tenant ${values[TENANT]}.`);
   console.log("Azure CLI will print a URL and a one-time device code. Open the URL and select that account.");
   if ((await ask("Press Enter to start, or type cancel: ")).trim() !== "") throw new Error("Sign-in cancelled; no relay settings changed.");
+  console.log("Preparing a separate Azure sign-in profile...");
   const root = managedAzureProfileRoot({ COPILOT_HOME: home });
   mkdirSync(root, { recursive: true, mode: 0o700 });
   const profile = mkdtempSync(join(root, "profile-"));
@@ -92,7 +93,7 @@ async function login(values, home, env, ask, reserve, signal) {
   if (launch.installer) cliEnv.AZ_INSTALLER = "MSI";
   await withProgress("Azure sign-in (waiting for the device code, browser approval, or Azure CLI to finish)", () =>
     run(launch.command, [...launch.prefix, "login", "--use-device-code", "--tenant", values[TENANT],
-      "--allow-no-subscriptions", "--output", "none"], cliEnv, signal));
+      "--allow-no-subscriptions", "--output", "none"], cliEnv, signal), { signal });
   assertExpectedLogin(profile, values[ACCOUNT], values[TENANT]);
   markManagedAzureProfile(profile);
   console.log("Azure sign-in complete. The expected account and tenant were verified.");
@@ -140,8 +141,9 @@ async function main() {
         isManagedAzureProfile(env[PROFILE], env[MANAGED_PROFILE], process.platform, managedAzureProfileRoot({ COPILOT_HOME: home })))) {
     // A configured installation can be upgraded without an interactive prompt.
     await checkConnection(env, { progress: withProgress });
+    console.log("PostgreSQL connection verified.");
     await withProgress("Installing the PostgreSQL plugin", () => installFiles(args[1] ?? "main", process.env));
-    console.log("Relay PostgreSQL connection verified. Reload extensions in a running session, or open Copilot.");
+    console.log("Plugin installation complete. Reload extensions in a running session, or open Copilot.");
     return;
   }
   if (action === "repair") {
@@ -195,17 +197,21 @@ async function main() {
       values[MANAGED_PROFILE] = values[PROFILE];
     }
     const updated = setConfig(text, values);
-    await checkConnection({ ...env, ...values }, { connect, signal: abort.signal, progress: withProgress });
+    const progress = (label, action) => withProgress(label, action, { signal: abort.signal });
+    await checkConnection({ ...env, ...values }, { connect, signal: abort.signal, progress });
     abort.signal.throwIfAborted();
+    console.log("PostgreSQL connection verified.");
     if (action === "install") {
-      console.log("Installing the verified plugin. Let this file-copy step finish before closing the terminal.");
-      await withProgress("Installing the PostgreSQL plugin", () => installFiles(args[1] ?? "main", process.env));
+      await withProgress("Installing the PostgreSQL plugin", () => installFiles(args[1] ?? "main", process.env), {
+        signal: abort.signal,
+        cancelMessage: "Cancellation requested. Waiting for the installer to finish before exiting; no new settings will be saved.",
+      });
     }
     abort.signal.throwIfAborted();
     if (configText(file) !== text) throw new Error("Relay settings changed during setup. The new sign-in was not applied.");
     replaceFile(file, updated);
     savedProfile = true;
-    console.log("Relay PostgreSQL connection verified and settings saved. Reload extensions in any affected session, one session at a time.");
+    console.log("Relay settings saved. Reload extensions in any affected session, one session at a time.");
   } finally {
     process.off("SIGINT", cancel);
     input.close();
