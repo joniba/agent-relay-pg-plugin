@@ -8,6 +8,7 @@ import { createInterface } from "node:readline/promises";
 import { parseEnv } from "node:util";
 import { pathToFileURL } from "node:url";
 import { resolveAzureCli } from "../credentials/azure/cli-token-source.mjs";
+import { checkManagedRuntime } from "../credentials/azure/index.mjs";
 import { isManagedAzureProfile, MANAGED_PROFILE, managedAzureProfileRoot, markManagedAzureProfile } from "../credentials/azure/profile.mjs";
 import { replaceFile } from "../replace-file.mjs";
 import { normalizePluginEnv, resolvePluginConfig } from "../env-file.mjs";
@@ -78,6 +79,8 @@ function assertRetainedConfig(plugin, file) {
 }
 
 async function login(values, home, env, ask, reserve, signal) {
+  await checkManagedRuntime();
+  signal.throwIfAborted();
   console.log(`Azure sign-in: choose ${values[ACCOUNT]} in tenant ${values[TENANT]}.`);
   console.log("Azure CLI will print a URL and a one-time device code. Open the URL and select that account.");
   if ((await ask("Press Enter to start, or type cancel: ")).trim() !== "") throw new Error("Sign-in cancelled; no relay settings changed.");

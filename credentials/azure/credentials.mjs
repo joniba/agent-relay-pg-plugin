@@ -1,6 +1,15 @@
 import { createAzureCliTokenSource, AUTHORIZATION_TIMEOUT_MS } from "./cli-token-source.mjs";
 import { CACHE_ERROR, isManagedAzureProfile, MANAGED_PROFILE, managedAzureProfileRoot, REPAIR_COMMAND } from "./profile.mjs";
-import { createLaunchGate, needsSignIn } from "./launch-gate.mjs";
+import { coordinationRuntime, createLaunchGate, needsSignIn } from "./launch-gate.mjs";
+
+function usesManagedProfile(env) {
+  return isManagedAzureProfile(env.AZURE_CONFIG_DIR, env[MANAGED_PROFILE], process.platform, managedAzureProfileRoot(env));
+}
+
+// Without an existing profile the caller is about to create a managed one.
+export async function checkManagedRuntime(env) {
+  if (!env || usesManagedProfile(env)) await coordinationRuntime();
+}
 
 function authorizationFailureReason(error) {
   if (error?.code === CACHE_ERROR) return "Azure sign-in cache missing or unreadable; run the PostgreSQL plugin's repair command";
@@ -53,7 +62,7 @@ export function createAzureEntraCredentials({
   credential, scope = PG_AAD_SCOPE, tenantId, env = process.env,
   log = () => {}, clock = Date.now, timeoutMs, dataDir,
 } = {}) {
-  const managed = isManagedAzureProfile(env.AZURE_CONFIG_DIR, env[MANAGED_PROFILE], process.platform, managedAzureProfileRoot(env));
+  const managed = usesManagedProfile(env);
   const deadline = timeoutMs ?? (managed && process.platform === "win32" ? 300_000 : AUTHORIZATION_TIMEOUT_MS);
   const source = credential ?? createAzureCliTokenSource({ tenantId, env, log, timeoutMs: deadline, managed });
   const gate = managed && dataDir !== undefined ? createLaunchGate({

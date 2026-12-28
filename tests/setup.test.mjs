@@ -62,6 +62,15 @@ test("doctor gives the repair command for a cache failure without touching Postg
   }), /agent-relay-pg\.mjs repair/);
 });
 
+test("cancelling during runtime validation does not launch authorization", async () => {
+  const abort = new AbortController();
+  const pending = checkConnection({
+    AGENT_RELAY_PG_HOST: "db.example.invalid", AGENT_RELAY_PG_USER: "relay", AGENT_RELAY_PG_DB: "db",
+  }, { signal: abort.signal, getCredentials: () => assert.fail("cancelled check launched credentials") });
+  abort.abort();
+  await assert.rejects(pending, { name: "AbortError" });
+});
+
 test("doctor uses the credential first and verifies with a read-only SQL query", async () => {
   const calls = [];
   await checkConnection({ AGENT_RELAY_PG_HOST: "db.example.invalid", AGENT_RELAY_PG_USER: "relay",

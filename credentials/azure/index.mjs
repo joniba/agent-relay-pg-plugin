@@ -11,4 +11,4 @@
  * `@azure/*` imports inside this folder; never let an Azure type or import leak
  * outward. See ./README.md.
  */
-export { createAzureEntraCredentials } from "./credentials.mjs";
+export { checkManagedRuntime, createAzureEntraCredentials } from "./credentials.mjs";

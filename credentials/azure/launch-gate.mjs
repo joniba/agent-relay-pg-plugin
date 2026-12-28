@@ -25,7 +25,7 @@ export async function coordinationRuntime() {
 
 function deferred(message, remainingMs) {
   return Object.assign(new Error(message), {
-    code: "AGENT_RELAY_AUTH_DEFERRED", retryAfterMs: remainingMs,
+    code: "AGENT_RELAY_AUTH_DEFERRED", authorizationDeferred: true, retryAfterMs: remainingMs,
   });
 }
 

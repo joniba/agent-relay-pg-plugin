@@ -10,6 +10,7 @@ const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function databaseFailureReason(error) {
   const code = error?.code;
+  if (error?.authorizationDeferred === true) return "authorization deferred";
   if (["ENOTFOUND", "ECONNREFUSED", "ECONNRESET", "ETIMEDOUT"].includes(code)) {
     return code;
   }
@@ -182,6 +183,7 @@ export function createPostgresTransport({
   let prefetchedPasswords = [];
   let reservedIdle = 0;
   let failedPolls = 0;
+  let authorizationDeferred = false;
   let onRegistered;
   const activeClients = new Set();
   let migrateClient = null;
@@ -297,7 +299,12 @@ export function createPostgresTransport({
     }
   }
 
-  const pollDelayMs = () => Math.min(60_000, pollIntervalMs * 2 ** Math.min(failedPolls, 5));
+  const pollDelayMs = () => {
+    // Give a returning pooled connection a chance before its 30s idle timeout.
+    // This does not shorten the credential provider's launch cooldown.
+    const limit = authorizationDeferred && pool?.totalCount > 0 ? 20_000 : 60_000;
+    return Math.min(limit, pollIntervalMs * 2 ** Math.min(failedPolls, 5));
+  };
 
   function prunePrefetchedPasswords(now = Date.now()) {
     while (prefetchedPasswords.length > 0 && now > prefetchedPasswords[0].expiresAt) {
@@ -887,11 +894,15 @@ export function createPostgresTransport({
           }
           if (failedPolls) log(`postgres poll recovered after ${failedPolls} failed attempt(s)`);
           failedPolls = 0;
+          authorizationDeferred = false;
         } catch (error) {
           if (stopped) return;
           failedPolls++;
+          const wasDeferred = authorizationDeferred;
+          authorizationDeferred = error?.authorizationDeferred === true;
+          if (authorizationDeferred && wasDeferred) return;
           log(`postgres poll failed attempt=${failedPolls} next_retry_ms=${pollDelayMs()} reason=${databaseFailureReason(error)}`, {
-            level: "warning",
+            level: authorizationDeferred ? "debug" : "warning",
           });
         } finally {
           draining = false;

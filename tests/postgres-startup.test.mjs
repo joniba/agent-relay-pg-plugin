@@ -136,6 +136,7 @@ test("a helper cooldown never holds back a heartbeat on a newly idle connection"
   let idle = 0;
   let calls = 0;
   let heartbeats = 0;
+  const lines = [];
   class Pool {
     get totalCount() { return 1; }
     get idleCount() { return idle; }
@@ -153,26 +154,31 @@ test("a helper cooldown never holds back a heartbeat on a newly idle connection"
   }
   const transport = createPostgresTransport({
     host: "test.invalid", user: "test", database: "test", heartbeatIntervalMs: 0,
+    log: line => lines.push(line),
     loadPg: async () => ({ default: { Pool } }),
   });
   await transport.init({
     self: { id: "session", name: "fixture" },
     credentials: { get: async () => {
       if (++calls === 1) return "initial";
-      throw Object.assign(new Error("deferred"), { retryAfterMs: 300_000 });
+      throw Object.assign(new Error("deferred"), { authorizationDeferred: true, retryAfterMs: 300_000 });
     } },
   });
   t.mock.timers.enable({ apis: ["setTimeout"] });
   try {
     transport.startReceiving(async () => {});
-    t.mock.timers.tick(3000);
-    await new Promise(resolve => setImmediate(resolve));
-    assert.equal(calls, 2);
+    for (const interval of [3000, 6000, 12000, 20000]) {
+      t.mock.timers.tick(interval);
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    assert.equal(calls, 5);
+    assert.equal(lines.filter(line => line.includes("reason=authorization deferred")).length, 1);
+    assert.ok(!lines.some(line => line.includes("database operation failed")));
     idle = 1;
-    t.mock.timers.tick(6000);
+    t.mock.timers.tick(20000);
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(heartbeats, 1);
-    assert.equal(calls, 2);
+    assert.equal(calls, 5);
   } finally { await transport.stop(); }
 });
 

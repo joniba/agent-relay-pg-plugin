@@ -109,7 +109,10 @@ needs a new connection, retry it after the active authorization finishes.
 After a failed acquisition the group pauses new launches for 30, 60, 120, 240, then at most
 300 seconds. A successful acquisition clears the pause. Session-specific launch failures
 (for example a missing executable) do not delay other sessions. The normal database retry
-delay still caps at one minute so healthy pooled connections can be reused. Ordinary renewals
+delay still caps at one minute. When authorization is deferred and there is a pooled
+connection, the next poll is scheduled within 20 seconds to catch a returning healthy
+connection before its 30-second idle timeout. This does not shorten the launch pause.
+Ordinary renewals
 need no user action. A confirmed account or sign-in failure produces one actionable warning
 on renewal per affected session; run the installed repair command and reload affected sessions.
 Previously running versions do not participate until reloaded.
