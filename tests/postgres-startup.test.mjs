@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events";
 import { createServer } from "node:net";
 import { mock, test } from "node:test";
 import assert from "node:assert/strict";
@@ -228,6 +229,92 @@ test("a helper cooldown never holds back a heartbeat on a newly idle connection"
     assert.equal(calls, 5);
   } finally { await transport.stop(); }
 });
+
+async function withDeferredRoster(t, stopOnRelease) {
+  const { Pool } = (await import("pg")).default;
+  const delivery = Promise.withResolvers();
+  let connections = 0;
+  let authorizations = 0;
+  let claims = 0;
+  let heartbeats = 0;
+  let deliveries = 0;
+  class Client extends EventEmitter {
+    _queryable = true;
+    constructor(options) {
+      super();
+      this.password = options.password;
+    }
+    connect(done) {
+      connections++;
+      this.password().then(() => done(), done);
+    }
+    query(sql, params, done) {
+      if (!done) return Promise.resolve({ rows: [{ key: "schema_version", value: "2" }] });
+      let rows = [];
+      if (sql.startsWith("SELECT id, name")) rows = [{ id: "peer", name: "peer" }];
+      if (sql.startsWith("UPDATE agents SET last_heartbeat")) heartbeats++;
+      if (sql.includes("FOR UPDATE SKIP LOCKED") && ++claims === 1) rows = [{ id: "message" }];
+      done(null, { rows, rowCount: 1 });
+    }
+    end(done) { this.emit("end"); done?.(); }
+  }
+  const transport = createPostgresTransport({
+    host: "test.invalid", user: "test", database: "test",
+    loadPg: async () => ({ default: { Pool, Client } }),
+  });
+  const tick = async ms => {
+    t.mock.timers.tick(ms);
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  try {
+    await transport.init({
+      self: { id: "session", name: "fixture" },
+      credentials: { get: async () => {
+        authorizations++;
+        if (authorizations === 1 || authorizations > 5) return "fixture";
+        throw Object.assign(new Error("Another session is authorizing"), { authorizationDeferred: true });
+      } },
+    });
+    await tick(30_000); // Evict the initial migration client before starting the receive clock.
+    transport.startReceiving(async () => { deliveries++; await delivery.promise; });
+    for (const interval of [3000, 6000, 12000, 24000]) await tick(interval);
+    assert.equal(authorizations, 5);
+    await tick(1000); // At 46s the next receive retry is still due at 93s.
+    assert.deepEqual(await transport.listAgents(), [{ id: "peer", name: "peer" }]);
+    if (stopOnRelease) {
+      await transport.stop();
+      await tick(60_000);
+      assert.equal(claims, 0);
+      assert.equal(authorizations, 6);
+      return;
+    }
+    await tick(0);
+    assert.equal(deliveries, 1);
+    await transport.listAgents();
+    await tick(10_000);
+    assert.equal(claims, 1, "no concurrent drain during delivery");
+    delivery.resolve();
+    await tick(0);
+    for (let i = 0; i < 12; i++) await tick(3000);
+    assert.ok(heartbeats > 0);
+    assert.equal(claims, 13);
+    await tick(1000);
+    assert.equal(claims, 13, "superseded retry did not fire at 93s");
+    assert.equal(connections, 2, "only migration and roster opened connections");
+    assert.equal(authorizations, 6, "receive reused the roster client without authorization");
+    await transport.stop();
+    await tick(60_000);
+    assert.equal(claims, 13);
+    assert.equal(authorizations, 6);
+  } finally {
+    delivery.resolve();
+    await transport.stop();
+  }
+}
+
+test("an empty-pool deferral reuses a roster connection before pg evicts it", t => withDeferredRoster(t, false));
+test("stop cancels a pending roster release during receive backoff", t => withDeferredRoster(t, true));
 
 test("mid-session renewal pre-acquires credentials outside pg's timer only when the pool has no idle client", async () => {
   const order = [];

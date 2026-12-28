@@ -156,6 +156,7 @@ export function createPostgresTransport({
   if (!database) throw new Error("postgres transport requires a database");
 
   const POOL_MAX = 4;
+  const pooledRetryLimitMs = 20_000;
   const prefetchTtlMs = Math.min(Math.max(connectionTimeoutMillis, 15_000), 60_000);
   const staleSecs = staleMs / 1000;
   const leaseSecs = leaseMs / 1000;
@@ -168,8 +169,9 @@ export function createPostgresTransport({
   let pg;
   /** @type {AgentIdentity} */
   let self;
-  /** @type {ReturnType<typeof setInterval> | null} */
+  /** @type {ReturnType<typeof setTimeout> | null} */
   let timer = null;
+  let releaseCheck = null;
   /** @type {ReturnType<typeof setTimeout> | null} */
   let sweepTimer = null;
   let draining = false;
@@ -302,7 +304,7 @@ export function createPostgresTransport({
   const pollDelayMs = () => {
     // Give a returning pooled connection a chance before its 30s idle timeout.
     // This does not shorten the credential provider's launch cooldown.
-    const limit = authorizationDeferred && pool?.totalCount > 0 ? 20_000 : 60_000;
+    const limit = authorizationDeferred && pool?.totalCount > 0 ? pooledRetryLimitMs : 60_000;
     return Math.min(limit, pollIntervalMs * 2 ** Math.min(failedPolls, 5));
   };
 
@@ -825,13 +827,18 @@ export function createPostgresTransport({
     },
 
     startReceiving(onMessage) {
+      if (stopped || timer) return;
+      let waitingForIdle = false;
       const schedule = () => {
         if (stopped) return;
-        timer = setTimeout(() => void drain(), pollDelayMs());
+        const delay = pollDelayMs();
+        waitingForIdle = authorizationDeferred && delay > pooledRetryLimitMs;
+        timer = setTimeout(() => void drain(), delay);
         timer.unref?.();
       };
       const drain = () => {
         if (draining || stopped) return;
+        waitingForIdle = false;
         draining = true;
         drainPromise = (async () => {
           try {
@@ -921,6 +928,18 @@ export function createPostgresTransport({
         })();
       };
 
+      pool.on("release", error => {
+        if (error || stopped || !waitingForIdle || releaseCheck) return;
+        // pg emits release before it discards, reassigns or idles the client.
+        // Let queued work take priority, then consume only the pending retry.
+        const pending = timer;
+        releaseCheck = setImmediate(() => {
+          releaseCheck = null;
+          if (stopped || !waitingForIdle || timer !== pending || !hasAvailableIdleClient()) return;
+          clearTimeout(timer);
+          drain();
+        });
+      });
       schedule();
       scheduleSweep();
     },
@@ -932,6 +951,10 @@ export function createPostgresTransport({
       stopping = (async () => {
         stopped = true;
         prefetchedPasswords.length = 0;
+        if (releaseCheck) {
+          clearImmediate(releaseCheck);
+          releaseCheck = null;
+        }
         if (timer) {
           clearTimeout(timer);
           timer = null;
