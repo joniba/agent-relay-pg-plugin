@@ -83,7 +83,7 @@ for (const [attempts, expectedLevels] of [
   test(`startup preserves the final error and reports each failure sequence: ${attempts.join(", ")}`, async () => {
     const errors = attempts.map((kind, i) => kind === "deferred"
       ? Object.assign(new Error(`Another session is authorizing. Retry in ${i + 1} seconds.`), { authorizationDeferred: true })
-      : new Error(`Database unavailable ${i}`));
+      : new Error(`Database operation deferred by server ${i}`));
     const diagnostics = [];
     const sleeps = [];
     let calls = 0;
@@ -96,8 +96,8 @@ for (const [attempts, expectedLevels] of [
       } } }),
       sleep: async ms => sleeps.push(ms),
       log: (message, opts) => {
-        if (opts?.level === "debug" || opts?.level === "warning" || opts?.level === "error") {
-          diagnostics.push({ level: opts.level, message });
+        if (/deferred|connect failed/.test(message) || ["debug", "warning", "error"].includes(opts?.level)) {
+          diagnostics.push({ level: opts?.level, message });
         }
       },
     });
