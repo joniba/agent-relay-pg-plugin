@@ -237,6 +237,7 @@ async function withDeferredRoster(t, stopOnRelease) {
   let authorizations = 0;
   let claims = 0;
   let heartbeats = 0;
+  const recovery = [];
   let deliveries = 0;
   class Client extends EventEmitter {
     _queryable = true;
@@ -252,8 +253,14 @@ async function withDeferredRoster(t, stopOnRelease) {
       if (!done) return Promise.resolve({ rows: [{ key: "schema_version", value: "2" }] });
       let rows = [];
       if (sql.startsWith("SELECT id, name")) rows = [{ id: "peer", name: "peer" }];
-      if (sql.startsWith("UPDATE agents SET last_heartbeat")) heartbeats++;
-      if (sql.includes("FOR UPDATE SKIP LOCKED") && ++claims === 1) rows = [{ id: "message" }];
+      if (sql.startsWith("UPDATE agents SET last_heartbeat") && ++heartbeats === 1) {
+        recovery.push("stale");
+        return done(null, { rows, rowCount: 0 });
+      }
+      if (sql.includes("FOR UPDATE SKIP LOCKED") && ++claims === 1) {
+        recovery.push("claim");
+        rows = [{ id: "message" }];
+      }
       done(null, { rows, rowCount: 1 });
     }
     end(done) { this.emit("end"); done?.(); }
@@ -270,6 +277,7 @@ async function withDeferredRoster(t, stopOnRelease) {
   try {
     await transport.init({
       self: { id: "session", name: "fixture" },
+      onRegistered: () => recovery.push("registered"),
       credentials: { get: async () => {
         authorizations++;
         if (authorizations === 1 || authorizations > 5) return "fixture";
@@ -290,15 +298,19 @@ async function withDeferredRoster(t, stopOnRelease) {
       return;
     }
     await tick(0);
+    assert.deepEqual(recovery, ["stale", "registered", "claim"]);
     assert.equal(deliveries, 1);
     await transport.listAgents();
     await tick(10_000);
     assert.equal(claims, 1, "no concurrent drain during delivery");
     delivery.resolve();
     await tick(0);
-    for (let i = 0; i < 12; i++) await tick(3000);
-    assert.ok(heartbeats > 0);
-    assert.equal(claims, 13);
+    for (let i = 1; i <= 12; i++) {
+      await tick(2999);
+      assert.equal(claims, i);
+      await tick(1);
+      assert.equal(claims, i + 1);
+    }
     await tick(1000);
     assert.equal(claims, 13, "superseded retry did not fire at 93s");
     assert.equal(connections, 2, "only migration and roster opened connections");

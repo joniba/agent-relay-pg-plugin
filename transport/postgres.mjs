@@ -849,13 +849,14 @@ export function createPostgresTransport({
           // have been reassigned), re-register to re-acquire an alias.
           const now = Date.now();
           if (now - lastHeartbeat >= heartbeatIntervalMs) {
-            lastHeartbeat = now;
             const hb = await poolQuery(
               `UPDATE agents SET last_heartbeat = now()
                WHERE id = $1 AND online AND last_heartbeat >= now() - make_interval(secs => $2)`,
               [self.id, staleSecs],
             );
             if (hb.rowCount === 0 && !stopped && !deregistered) await register(self);
+            // A deferred attempt must not suppress the heartbeat on early recovery.
+            lastHeartbeat = now;
           }
           if (stopped) return;
 
