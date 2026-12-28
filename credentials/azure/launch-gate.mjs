@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { mkdir, realpath } from "node:fs/promises";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { SIGN_IN_REQUIRED, WRONG_ACCOUNT } from "./cli-token-source.mjs";
 import { CACHE_ERROR, REPAIR_COMMAND } from "./profile.mjs";
@@ -25,6 +25,7 @@ export function createLaunchGate({ dataDir, profile, account, tenantId, scope, t
   let path;
 
   async function open() {
+    if (!dataDir || !isAbsolute(dataDir)) throw new Error("Relay state directory is unavailable");
     const { DatabaseSync } = await import("node:sqlite");
     if (!path) {
       let canonical;
@@ -96,7 +97,7 @@ export function createLaunchGate({ dataDir, profile, account, tenantId, scope, t
           result = await acquire();
         } catch (error) {
           sourceFailure = error;
-          if (!signal.aborted) {
+          if (!signal.aborted && !error?.localFailure) {
             const failures = Math.min(5, (row?.failures ?? 0) + 1);
             const repairCode = needsSignIn(error) ? error.code : null;
             const delay = repairCode ? MAX_PAUSE_MS : Math.min(MAX_PAUSE_MS, 30_000 * 2 ** (failures - 1));
@@ -117,6 +118,11 @@ export function createLaunchGate({ dataDir, profile, account, tenantId, scope, t
     } catch (error) {
       if (signal.aborted) throw new Error("Azure authorization was cancelled");
       if (error?.code === "AGENT_RELAY_AUTH_DEFERRED" || sourceFailure === error || needsSignIn(error)) throw error;
+      if (error?.code === "ERR_UNKNOWN_BUILTIN_MODULE") {
+        throw Object.assign(new Error("Managed relay authorization needs node:sqlite. Use Node 22.13 or later with SQLite enabled."), {
+          code: "AGENT_RELAY_AUTH_COORDINATION", retryable: false,
+        });
+      }
       throw Object.assign(new Error("Relay could not coordinate Azure authorization. Check access to the local Relay data directory."), {
         code: "AGENT_RELAY_AUTH_COORDINATION", retryable: false,
       });

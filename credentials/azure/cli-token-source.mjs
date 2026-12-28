@@ -22,7 +22,7 @@ function sanitizeSyncError(error) {
   const code = typeof error?.code === "string" && /^[A-Z0-9_]+$/.test(error.code)
     ? error.code
     : (error?.name || "Error");
-  return safeError(`Azure authorization program could not be prepared (${code})`);
+  return safeError(`Azure authorization program could not be prepared (${code})`, { localFailure: true });
 }
 
 function findEnvKey(env, name, caseInsensitive) {
@@ -64,7 +64,7 @@ function authorizationEnvironment(env, log, platform = process.platform) {
   if (/^[\da-f]{2}-[\da-f]{32}-[\da-f]{16}-[\da-f]{2}$/i.test(marker ?? "")) {
     const canonical = getEnvValue(childEnv, "SESSION_ID", caseInsensitive);
     if (!/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(canonical ?? "")) {
-      throw safeError("Azure authorization: session attribution cannot be normalized", { retryable: false });
+      throw safeError("Azure authorization: session attribution cannot be normalized", { retryable: false, localFailure: true });
     }
     setEnvValue(childEnv, "COPILOT_AGENT_SESSION_ID", canonical, caseInsensitive);
     log("authorization: normalized session attribution");
@@ -112,12 +112,12 @@ export function resolveAzureCli(env = process.env, platform = process.platform) 
         throw sanitizeSyncError(error);
       }
       if (!isUsableExecutable(python, platform) || !wrapper.includes('python.exe" -IBm azure.cli')) {
-        throw safeError("Azure authorization: the installed az.cmd wrapper is unsupported", { retryable: false });
+        throw safeError("Azure authorization: the installed az.cmd wrapper is unsupported", { retryable: false, localFailure: true });
       }
       return { command: python, prefix: ["-IBm", "azure.cli"], installer: true };
     }
   }
-  throw safeError("Azure authorization: Azure CLI was not found in this session's PATH", { retryable: false });
+  throw safeError("Azure authorization: Azure CLI was not found in this session's PATH", { retryable: false, localFailure: true });
 }
 
 function commandFailure(stderr, code) {
@@ -269,7 +269,7 @@ export function createAzureCliTokenSource({
               log(`authorization output limit exceeded retained_chars=${stdout.length}`, { level: "warning" });
               finish(safeError("Azure authorization returned more output than allowed"));
             } else if (launchError) {
-              finish(safeError(`Azure authorization program could not start (${launchError.code ?? launchError.name})`));
+              finish(safeError(`Azure authorization program could not start (${launchError.code ?? launchError.name})`, { localFailure: true }));
             } else if (code !== 0) {
               finish(commandFailure(stderr, code));
             } else {

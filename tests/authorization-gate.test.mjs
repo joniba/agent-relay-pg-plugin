@@ -6,6 +6,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAzureEntraCredentials } from "../credentials/azure/credentials.mjs";
+import { createAzureCliTokenSource } from "../credentials/azure/cli-token-source.mjs";
 import { markManagedAzureProfile } from "../credentials/azure/profile.mjs";
 import { createPostgresTransport } from "../transport/postgres.mjs";
 
@@ -73,6 +74,25 @@ test("a stalled owner does not prevent cancellation or bounded waiting", async t
     release.resolve({ token: "owner" });
     await pending;
   }
+});
+
+test("a missing executable cannot back off a different session with a valid launcher", async t => {
+  const options = fixture(t);
+  const missing = createAzureEntraCredentials({
+    ...options, credential: createAzureCliTokenSource({ env: { ...options.env, PATH: "" } }),
+  });
+  t.after(() => missing.close());
+  await assert.rejects(missing.get(), { localFailure: true, retryable: false });
+  const healthy = provider(t, { ...options, timeoutMs: 100 }, async () => ({ token: "own-result" }));
+  assert.equal(await healthy.get(), "own-result");
+});
+
+test("an unavailable runtime data directory never silently starts uncoordinated helpers", async t => {
+  const options = fixture(t);
+  const session = provider(t, { ...options, dataDir: null }, () => assert.fail("coordination bypassed"));
+  await assert.rejects(session.get(), { code: "AGENT_RELAY_AUTH_COORDINATION", retryable: false });
+  const probe = provider(t, { env: options.env }, async () => ({ token: "verified" }));
+  assert.equal(await probe.get(), "verified");
 });
 
 test("one timeout suppresses retries from tools and peers, then a successful roster clears the delay", async t => {

@@ -95,8 +95,8 @@ not immediately retried at startup.
 
 ### Multiple sessions on one machine
 
-Running extensions using the same managed Azure profile, account, tenant, scope and Relay
-data directory allow **one authorization helper at a time**. A successful cold start still
+Live participating extensions using the same managed Azure profile, account, tenant, scope
+and Relay data directory allow **one authorization helper at a time**. A successful cold start still
 requires one helper per session: no token is handed from one session to another. Start or
 reload sessions one at a time on a slow machine. A waiting request has up to one authorization
 timeout to obtain the turn, separate from the CLI's own deadline. Queue contention counts
@@ -104,8 +104,9 @@ against the existing bounded startup attempts; if startup ultimately fails, relo
 the other sessions connect.
 
 After a failed acquisition the group pauses new launches for 30, 60, 120, 240, then at most
-300 seconds. A successful acquisition clears the pause. The normal database retry delay
-still caps at one minute unless authorization requires a longer pause. Ordinary renewals
+300 seconds. A successful acquisition clears the pause. Session-specific launch failures
+(for example a missing executable) do not delay other sessions. The normal database retry
+delay still caps at one minute so healthy pooled connections can be reused. Ordinary renewals
 need no user action. A confirmed account or sign-in failure produces one actionable warning
 on renewal per affected session; run the installed repair command and reload affected sessions.
 Previously running versions do not participate until reloaded.
@@ -116,7 +117,9 @@ a failure count, retry time and an optional known error category, not tokens, ac
 or server output. No background service, periodic refresh or sign-in is added. If the state
 directory is inaccessible the plugin reports an error instead of starting uncoordinated
 helpers. Password mode, unmanaged Azure profiles, and explicit setup/doctor checks do not
-use this runtime coordination.
+use this runtime coordination. Cancellation stops the owned helper before releasing the
+lock. A forced host exit releases the lock but cannot guarantee Windows also stopped
+the child process; it may briefly overlap a new launch. This is not a process supervisor.
 
 The relay log records authorization starts, program process IDs, elapsed times, shared
 requests, cache hits, connection timing, and polling recovery. It never records token

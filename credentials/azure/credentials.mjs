@@ -46,7 +46,7 @@ function authorizationFailureReason(error) {
  *   tenant enforces MFA), so the token targets the server's tenant explicitly
  *   instead of relying on the `az` default context. Ignored when a `credential`
  *   is injected.
- * @param {string} [opts.dataDir] Relay runtime state directory. Setup probes run independently.
+ * @param {string|null} [opts.dataDir] Relay state directory. Omitted for independent setup probes.
  * @returns {CredentialProvider}
  */
 export function createAzureEntraCredentials({
@@ -56,7 +56,7 @@ export function createAzureEntraCredentials({
   const managed = isManagedAzureProfile(env.AZURE_CONFIG_DIR, env[MANAGED_PROFILE], process.platform, managedAzureProfileRoot(env));
   const deadline = timeoutMs ?? (managed && process.platform === "win32" ? 300_000 : AUTHORIZATION_TIMEOUT_MS);
   const source = credential ?? createAzureCliTokenSource({ tenantId, env, log, timeoutMs: deadline, managed });
-  const gate = managed && dataDir ? createLaunchGate({
+  const gate = managed && dataDir !== undefined ? createLaunchGate({
     dataDir, profile: env.AZURE_CONFIG_DIR, account: env.AGENT_RELAY_AZURE_ACCOUNT,
     tenantId, scope, timeoutMs: deadline, clock,
   }) : null;

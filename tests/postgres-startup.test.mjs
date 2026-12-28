@@ -132,6 +132,48 @@ test("poll failures are logged, delay later attempts, recover, and stop cleanly"
   }
 });
 
+test("a helper cooldown never holds back a heartbeat on a newly idle connection", async t => {
+  let idle = 0;
+  let calls = 0;
+  let heartbeats = 0;
+  class Pool {
+    get totalCount() { return 1; }
+    get idleCount() { return idle; }
+    on() {}
+    async connect() {
+      return { query: async () => ({ rows: [{ key: "schema_version", value: "2" }] }), release() {} };
+    }
+    async query(sql) {
+      if (sql.includes("last_heartbeat")) heartbeats++;
+      return { rows: [], rowCount: 1 };
+    }
+    async end() {}
+  }
+  const transport = createPostgresTransport({
+    host: "test.invalid", user: "test", database: "test", heartbeatIntervalMs: 0,
+    loadPg: async () => ({ default: { Pool } }),
+  });
+  await transport.init({
+    self: { id: "session", name: "fixture" },
+    credentials: { get: async () => {
+      if (++calls === 1) return "initial";
+      throw Object.assign(new Error("deferred"), { retryAfterMs: 300_000 });
+    } },
+  });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    transport.startReceiving(async () => {});
+    t.mock.timers.tick(3000);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(calls, 2);
+    idle = 1;
+    t.mock.timers.tick(6000);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(heartbeats, 1);
+    assert.equal(calls, 2);
+  } finally { await transport.stop(); }
+});
+
 test("mid-session renewal pre-acquires credentials outside pg's timer only when the pool has no idle client", async () => {
   const order = [];
   const poolOptions = [];
