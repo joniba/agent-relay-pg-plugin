@@ -75,25 +75,47 @@ test("non-retryable authorization failure is terminal without provider-specific 
   }
 });
 
-test("startup deferrals produce one diagnostic and preserve the actionable final error", async () => {
-  const log = [];
-  const sleeps = [];
-  const transport = createPostgresTransport({
-    host: "test.invalid", user: "test", database: "test",
-    loadPg: async () => ({ default: { Pool: class { constructor() { assert.fail("unexpected database access"); } } } }),
-    sleep: async ms => sleeps.push(ms),
-    log: (message, opts) => log.push({ message, level: opts?.level }),
+for (const [attempts, expectedLevels] of [
+  [["deferred", "deferred", "deferred"], ["debug"]],
+  [["deferred", "database", "deferred"], ["debug", "warning", "debug"]],
+  [["deferred", "database", "database"], ["debug", "warning", "error"]],
+]) {
+  test(`startup preserves the final error and reports each failure sequence: ${attempts.join(", ")}`, async () => {
+    const errors = attempts.map((kind, i) => kind === "deferred"
+      ? Object.assign(new Error(`Authorization deferred ${i}`), { authorizationDeferred: true })
+      : new Error(`Database unavailable ${i}`));
+    const levels = [];
+    const sleeps = [];
+    let calls = 0;
+    const transport = createPostgresTransport({
+      host: "test.invalid", user: "test", database: "test",
+      loadPg: async () => ({ default: { Pool: class {
+        on() {}
+        async connect() { throw errors[calls - 1]; }
+        async end() {}
+      } } }),
+      sleep: async ms => sleeps.push(ms),
+      log: (message, opts) => {
+        if (message.includes("deferred") || opts?.level === "warning" || opts?.level === "error") {
+          levels.push(opts?.level);
+        }
+      },
+    });
+    try {
+      await assert.rejects(transport.init({
+        self: { id: "s", name: "fixture" },
+        credentials: { get: async () => {
+          const i = calls++;
+          if (attempts[i] === "deferred") throw errors[i];
+          return "test-token";
+        } },
+      }), thrown => thrown === errors.at(-1));
+      assert.equal(calls, attempts.length);
+      assert.deepEqual(sleeps, [2000, 4000]);
+      assert.deepEqual(levels, expectedLevels);
+    } finally { await transport.stop(); }
   });
-  const error = Object.assign(new Error("Another session is authorizing. Retry shortly."), { authorizationDeferred: true });
-  try {
-    await assert.rejects(transport.init({
-      self: { id: "s", name: "fixture" }, credentials: { get: async () => { throw error; } },
-    }), thrown => thrown === error);
-    assert.deepEqual(sleeps, [2000, 4000]);
-    assert.equal(log.filter(line => line.level === "debug" && line.message.includes("deferred")).length, 1);
-    assert.ok(!log.some(line => line.level === "warning" || line.level === "error"));
-  } finally { await transport.stop(); }
-});
+}
 
 test("poll failures are logged, delay later attempts, recover, and stop cleanly", async (t) => {
   let failing = true;
