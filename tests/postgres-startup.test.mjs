@@ -82,9 +82,9 @@ for (const [attempts, expectedLevels] of [
 ]) {
   test(`startup preserves the final error and reports each failure sequence: ${attempts.join(", ")}`, async () => {
     const errors = attempts.map((kind, i) => kind === "deferred"
-      ? Object.assign(new Error(`Authorization deferred ${i}`), { authorizationDeferred: true })
+      ? Object.assign(new Error(`Another session is authorizing. Retry in ${i + 1} seconds.`), { authorizationDeferred: true })
       : new Error(`Database unavailable ${i}`));
-    const levels = [];
+    const diagnostics = [];
     const sleeps = [];
     let calls = 0;
     const transport = createPostgresTransport({
@@ -96,8 +96,8 @@ for (const [attempts, expectedLevels] of [
       } } }),
       sleep: async ms => sleeps.push(ms),
       log: (message, opts) => {
-        if (message.includes("deferred") || opts?.level === "warning" || opts?.level === "error") {
-          levels.push(opts?.level);
+        if (opts?.level === "debug" || opts?.level === "warning" || opts?.level === "error") {
+          diagnostics.push({ level: opts.level, message });
         }
       },
     });
@@ -112,7 +112,12 @@ for (const [attempts, expectedLevels] of [
       }), thrown => thrown === errors.at(-1));
       assert.equal(calls, attempts.length);
       assert.deepEqual(sleeps, [2000, 4000]);
-      assert.deepEqual(levels, expectedLevels);
+      assert.deepEqual(diagnostics.map(line => line.level), expectedLevels);
+      for (const { level, message } of diagnostics) {
+        if (level === "debug") assert.match(message, /authorization deferred/);
+        if (level === "warning") assert.match(message, /connect failed.*retrying/);
+        if (level === "error") assert.match(message, /connect failed.*giving up/);
+      }
     } finally { await transport.stop(); }
   });
 }
