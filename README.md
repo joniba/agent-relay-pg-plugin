@@ -88,11 +88,35 @@ private working copy and Relay publishes that copy only after a successful autho
 A killed process cannot truncate the saved cache. Azure CLI telemetry upload subprocesses are always disabled in the
 authorization child environment (`AZURE_CORE_COLLECT_TELEMETRY=false`), and
 connection lifetimes are jittered across 40–50 minutes so concurrent sessions do not
-renew in lockstep. Concurrent authorization requests share one running program.
-Tokens are reused in memory until five minutes before their reported expiry; they are
-never saved to disk. Timeouts and sign-in-required errors fail fast without startup
-retries. Database polling failures are reported and retried with increasing delays, up
-to one minute.
+renew in lockstep. Concurrent requests in one session share a single authorization.
+Each session reuses its own in-memory token until five minutes before the reported expiry.
+Azure CLI manages its own sign-in cache. A failed sign-in or a timed-out CLI process is
+not immediately retried at startup.
+
+### Multiple sessions on one machine
+
+Running extensions using the same managed Azure profile, account, tenant, scope and Relay
+data directory allow **one authorization helper at a time**. A successful cold start still
+requires one helper per session: no token is handed from one session to another. Start or
+reload sessions one at a time on a slow machine. A waiting request has up to one authorization
+timeout to obtain the turn, separate from the CLI's own deadline. Queue contention counts
+against the existing bounded startup attempts; if startup ultimately fails, reload after
+the other sessions connect.
+
+After a failed acquisition the group pauses new launches for 30, 60, 120, 240, then at most
+300 seconds. A successful acquisition clears the pause. The normal database retry delay
+still caps at one minute unless authorization requires a longer pause. Ordinary renewals
+need no user action. A confirmed account or sign-in failure produces one actionable warning
+on renewal per affected session; run the installed repair command and reload affected sessions.
+Previously running versions do not participate until reloaded.
+
+Coordination uses Node's built-in `node:sqlite` (use Node 22.13+ or a runtime with that
+module enabled). A local file under `authorization` in Relay's data directory records only
+a failure count, retry time and an optional known error category, not tokens, account names
+or server output. No background service, periodic refresh or sign-in is added. If the state
+directory is inaccessible the plugin reports an error instead of starting uncoordinated
+helpers. Password mode, unmanaged Azure profiles, and explicit setup/doctor checks do not
+use this runtime coordination.
 
 The relay log records authorization starts, program process IDs, elapsed times, shared
 requests, cache hits, connection timing, and polling recovery. It never records token

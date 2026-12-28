@@ -72,7 +72,11 @@ import swap.
   the Azure CLI profile and atomically publish the encrypted cache only after
   successful authorization. A killed refresh cannot truncate the saved file.
   If the saved login is missing, expired, or unreadable, run
-  `npx --yes github:joniba/agent-relay-pg-plugin#main repair` from a terminal.
+  `node scripts/agent-relay-pg.mjs repair` from the installed plugin directory.
+- Running managed sessions sharing the same Relay data directory and Azure identity serialize
+  helper launches. The coordination file contains backoff metadata only. A failed renewal
+  delays subsequent launches across those sessions, but no access token crosses processes.
+  See the repository README for the limits and recovery procedure.
 - Diagnostic logs contain elapsed times, process IDs, and classified failures,
   not tokens, command output, or account identifiers.
 

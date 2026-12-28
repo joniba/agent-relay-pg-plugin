@@ -2,7 +2,7 @@ import { readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 
-export const REPAIR_COMMAND = "npx --yes github:joniba/agent-relay-pg-plugin#main repair";
+export const REPAIR_COMMAND = "node scripts/agent-relay-pg.mjs repair (from the installed agent-relay-pg directory)";
 export const MANAGED_PROFILE = "AGENT_RELAY_AZURE_MANAGED_PROFILE";
 export const CACHE_ERROR = "AGENT_RELAY_AUTH_CACHE";
 const MARKER = ".agent-relay-azure-profile";

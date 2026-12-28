@@ -59,7 +59,7 @@ test("doctor gives the repair command for a cache failure without touching Postg
   }, {
     getCredentials: () => ({ async get() { throw error; }, async close() {} }),
     connect: () => assert.fail("PostgreSQL must not be contacted when authorization failed"),
-  }), /#main repair/);
+  }), /agent-relay-pg\.mjs repair/);
 });
 
 test("doctor uses the credential first and verifies with a read-only SQL query", async () => {

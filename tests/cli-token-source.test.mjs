@@ -340,7 +340,7 @@ test("AADSTS50020 and sign-in-required errors are non-retryable and telemetry is
   const p2 = h2.source.getToken("https://example.invalid/.default");
   const r2 = assert.rejects(
     p2,
-    err => /'az login' required.*#main repair/.test(err.message) && err.retryable === false,
+    err => /'az login' required.*agent-relay-pg\.mjs repair/.test(err.message) && err.retryable === false,
   );
   h2.child.stderr.emit("data", "ERROR: Please run 'az login' to setup account.");
   h2.child.emit("close", 1);

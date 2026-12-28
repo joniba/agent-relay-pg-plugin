@@ -10,6 +10,7 @@ const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function databaseFailureReason(error) {
   const code = error?.code;
+  if (Number.isFinite(error?.retryAfterMs)) return "authorization retry paused";
   if (["ENOTFOUND", "ECONNREFUSED", "ECONNRESET", "ETIMEDOUT"].includes(code)) {
     return code;
   }
@@ -182,6 +183,7 @@ export function createPostgresTransport({
   let prefetchedPasswords = [];
   let reservedIdle = 0;
   let failedPolls = 0;
+  let nextAuthorizationMs = 0;
   let onRegistered;
   const activeClients = new Set();
   let migrateClient = null;
@@ -297,7 +299,7 @@ export function createPostgresTransport({
     }
   }
 
-  const pollDelayMs = () => Math.min(60_000, pollIntervalMs * 2 ** Math.min(failedPolls, 5));
+  const pollDelayMs = () => Math.max(nextAuthorizationMs, Math.min(60_000, pollIntervalMs * 2 ** Math.min(failedPolls, 5)));
 
   function prunePrefetchedPasswords(now = Date.now()) {
     while (prefetchedPasswords.length > 0 && now > prefetchedPasswords[0].expiresAt) {
@@ -887,9 +889,12 @@ export function createPostgresTransport({
           }
           if (failedPolls) log(`postgres poll recovered after ${failedPolls} failed attempt(s)`);
           failedPolls = 0;
+          nextAuthorizationMs = 0;
         } catch (error) {
           if (stopped) return;
           failedPolls++;
+          nextAuthorizationMs = Number.isFinite(error?.retryAfterMs) ? Math.min(300_000, Math.max(0, error.retryAfterMs)) : 0;
+          if (nextAuthorizationMs && failedPolls > 1) return;
           log(`postgres poll failed attempt=${failedPolls} next_retry_ms=${pollDelayMs()} reason=${databaseFailureReason(error)}`, {
             level: "warning",
           });

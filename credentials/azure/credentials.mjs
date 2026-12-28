@@ -1,5 +1,6 @@
-import { createAzureCliTokenSource, AUTHORIZATION_TIMEOUT_MS, SIGN_IN_REQUIRED, WRONG_ACCOUNT } from "./cli-token-source.mjs";
-import { CACHE_ERROR, isManagedAzureProfile, MANAGED_PROFILE, managedAzureProfileRoot } from "./profile.mjs";
+import { createAzureCliTokenSource, AUTHORIZATION_TIMEOUT_MS } from "./cli-token-source.mjs";
+import { CACHE_ERROR, isManagedAzureProfile, MANAGED_PROFILE, managedAzureProfileRoot, REPAIR_COMMAND } from "./profile.mjs";
+import { createLaunchGate, needsSignIn } from "./launch-gate.mjs";
 
 function authorizationFailureReason(error) {
   if (error?.code === CACHE_ERROR) return "Azure sign-in cache missing or unreadable; run the PostgreSQL plugin's repair command";
@@ -45,20 +46,27 @@ function authorizationFailureReason(error) {
  *   tenant enforces MFA), so the token targets the server's tenant explicitly
  *   instead of relying on the `az` default context. Ignored when a `credential`
  *   is injected.
+ * @param {string} [opts.dataDir] Relay runtime state directory. Setup probes run independently.
  * @returns {CredentialProvider}
  */
 export function createAzureEntraCredentials({
   credential, scope = PG_AAD_SCOPE, tenantId, env = process.env,
-  log = () => {}, clock = Date.now, timeoutMs,
+  log = () => {}, clock = Date.now, timeoutMs, dataDir,
 } = {}) {
   const managed = isManagedAzureProfile(env.AZURE_CONFIG_DIR, env[MANAGED_PROFILE], process.platform, managedAzureProfileRoot(env));
   const deadline = timeoutMs ?? (managed && process.platform === "win32" ? 300_000 : AUTHORIZATION_TIMEOUT_MS);
   const source = credential ?? createAzureCliTokenSource({ tenantId, env, log, timeoutMs: deadline, managed });
+  const gate = managed && dataDir ? createLaunchGate({
+    dataDir, profile: env.AZURE_CONFIG_DIR, account: env.AGENT_RELAY_AZURE_ACCOUNT,
+    tenantId, scope, timeoutMs: deadline, clock,
+  }) : null;
+  const stop = new AbortController();
   let cached = null;
   let acquiring = null;
   let closed = false;
   let closing = null;
   let needsRepair = null;
+  let authorized = false;
 
   return {
     async get() {
@@ -72,9 +80,14 @@ export function createAzureEntraCredentials({
         acquiring = Promise.resolve().then(async () => {
           if (closed) throw new Error("Azure authorization provider is closed");
           const started = clock();
-          log("authorization request started");
+          const acquire = () => {
+            log("authorization request started");
+            return source.getToken(scope);
+          };
           try {
-            const result = await source.getToken(scope);
+            const result = gate
+              ? await gate(acquire, stop.signal, !authorized)
+              : await acquire();
             if (!result?.token) throw new Error("azure-entra credentials: token acquisition returned no token");
             if (closed) throw new Error("Azure authorization provider closed before acquisition finished");
             const remaining = typeof result.expiresOnTimestamp === "number"
@@ -84,13 +97,23 @@ export function createAzureEntraCredentials({
             if (Number.isFinite(remaining) && remaining <= 0) {
               throw new Error("Azure authorization returned an expired token");
             }
+            authorized = true;
             log(`authorization acquired elapsed_ms=${clock() - started} cacheable=${!!cached}`);
             return result.token;
           } catch (error) {
             // Guided repair selects a new profile. Until the session reloads its
             // configuration, retrying this old profile cannot repair sign-in.
-            if (managed && [CACHE_ERROR, SIGN_IN_REQUIRED, WRONG_ACCOUNT].includes(error?.code)) needsRepair = error;
-            log(`authorization request failed elapsed_ms=${clock() - started} reason=${authorizationFailureReason(error)}`, { level: "warning" });
+            if (managed && needsSignIn(error)) {
+              needsRepair = error;
+              // Startup errors are already displayed by core. A failed renewal
+              // otherwise only reaches the file log, so surface it once here.
+              if (authorized && !closed) log(`Agent Relay needs attention. Run ${REPAIR_COMMAND}, then reload extensions.`, { terminal: true });
+            }
+            if (error?.code !== "AGENT_RELAY_AUTH_DEFERRED") {
+              log(`authorization request failed elapsed_ms=${clock() - started} reason=${authorizationFailureReason(error)}`, {
+                level: needsRepair ? "debug" : "warning",
+              });
+            }
             throw error;
           }
         });
@@ -106,6 +129,7 @@ export function createAzureEntraCredentials({
     },
     close() {
       closed = true;
+      stop.abort();
       cached = null;
       closing ??= (async () => {
         await source.close?.();
