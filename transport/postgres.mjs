@@ -585,6 +585,7 @@ export function createPostgresTransport({
       // (SchemaTooNewError) can't heal, so it is NOT retried. On terminal
       // failure the error propagates so the entry marks the relay inactive.
       const attempts = Math.max(1, connectMaxAttempts);
+      let startupDeferred = false;
       for (let attempt = 1; attempt <= attempts; attempt++) {
         if (stopped) throw new Error("postgres transport stopped during initialization");
         try {
@@ -653,7 +654,13 @@ export function createPostgresTransport({
           const deterministic = err instanceof SchemaTooNewError ||
             err?.retryable === false || stopped;
           const isFinal = attempt === attempts;
-          if (deterministic || isFinal) {
+          if (err?.authorizationDeferred === true) {
+            // Core reports the final failure to the user. Waiting for another
+            // session is not a failed database connection.
+            if (!startupDeferred) log("postgres: startup authorization deferred", { level: "debug" });
+            startupDeferred = true;
+            if (deterministic || isFinal) throw err;
+          } else if (deterministic || isFinal) {
             if (isFinal && !deterministic && attempts > 1) {
               log(
                 `postgres: connect failed after ${attempts} attempts — giving up (${databaseFailureReason(err)})`,
@@ -661,11 +668,13 @@ export function createPostgresTransport({
               );
             }
             throw err;
+          } else {
+            startupDeferred = false;
+            log(
+              `postgres: connect failed (attempt ${attempt}/${attempts}) — retrying (${databaseFailureReason(err)})`,
+              { level: "warning" },
+            );
           }
-          log(
-            `postgres: connect failed (attempt ${attempt}/${attempts}) — retrying (${databaseFailureReason(err)})`,
-            { level: "warning" },
-          );
           const backoff = connectBackoffsMs[attempt - 1] ?? 0;
           if (backoff > 0) await sleep(backoff);
         }
