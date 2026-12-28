@@ -6,10 +6,21 @@ import { SIGN_IN_REQUIRED, WRONG_ACCOUNT } from "./cli-token-source.mjs";
 import { CACHE_ERROR, REPAIR_COMMAND } from "./profile.mjs";
 
 const MAX_PAUSE_MS = 300_000;
-const REPAIR_CODES = [CACHE_ERROR, SIGN_IN_REQUIRED, WRONG_ACCOUNT];
+const SHARED_REPAIR_CODES = [SIGN_IN_REQUIRED, WRONG_ACCOUNT];
 
 export function needsSignIn(error) {
-  return REPAIR_CODES.includes(error?.code);
+  return error?.code === CACHE_ERROR || SHARED_REPAIR_CODES.includes(error?.code);
+}
+
+export async function coordinationRuntime() {
+  try {
+    return await import("node:sqlite");
+  } catch (error) {
+    if (error.code !== "ERR_UNKNOWN_BUILTIN_MODULE") throw error;
+    throw Object.assign(new Error("Managed relay authorization needs node:sqlite. Use Node 22.13 or later with SQLite enabled."), {
+      code: "AGENT_RELAY_AUTH_COORDINATION", retryable: false,
+    });
+  }
 }
 
 function deferred(message, remainingMs) {
@@ -26,7 +37,7 @@ export function createLaunchGate({ dataDir, profile, account, tenantId, scope, t
 
   async function open() {
     if (!dataDir || !isAbsolute(dataDir)) throw new Error("Relay state directory is unavailable");
-    const { DatabaseSync } = await import("node:sqlite");
+    const { DatabaseSync } = await coordinationRuntime();
     if (!path) {
       let canonical;
       try { canonical = await realpath(profile); }
@@ -54,6 +65,11 @@ export function createLaunchGate({ dataDir, profile, account, tenantId, scope, t
     const until = performance.now() + timeoutMs;
     let db;
     let sourceFailure;
+    const checkDeadline = () => {
+      if (performance.now() >= until) {
+        throw deferred("Timed out waiting for relay authorization. If startup fails, reload extensions after the other sessions connect.", 6000);
+      }
+    };
     try {
       let pause = 250;
       for (;;) {
@@ -68,13 +84,17 @@ export function createLaunchGate({ dataDir, profile, account, tenantId, scope, t
         }
         db ??= await open();
         signal.throwIfAborted();
+        checkDeadline();
         try {
-          db.exec("BEGIN IMMEDIATE");
+          // Acquire the complete lock before starting a helper. An existing
+          // reader must not prevent committing its result after it exits.
+          db.exec("BEGIN EXCLUSIVE");
         } catch (error) {
           if (error.errcode !== 5) throw error; // SQLITE_BUSY
+          if (!startup) throw deferred("Another session is authorizing. Retry this relay request shortly.", 6000);
+          checkDeadline();
           const left = until - performance.now();
-          if (left <= 0) throw deferred("Another relay session is still authorizing. If startup fails, reload extensions after it connects.", 6000);
-          await sleep(Math.min(left, pause), undefined, { signal });
+          await sleep(Math.min(left, pause * (0.8 + Math.random() * 0.2)), undefined, { signal });
           pause = Math.min(5000, pause * 2);
           continue;
         }
@@ -85,13 +105,14 @@ export function createLaunchGate({ dataDir, profile, account, tenantId, scope, t
         retryAt = row?.retry_at ?? 0;
         if (cooldownMs()) {
           db.exec("ROLLBACK");
-          if (REPAIR_CODES.includes(row.repair_code)) {
+          if (SHARED_REPAIR_CODES.includes(row.repair_code)) {
             throw Object.assign(new Error(`Relay authorization requires attention. In a terminal run: ${REPAIR_COMMAND}`),
               { code: row.repair_code, retryable: false });
           }
           continue;
         }
         signal.throwIfAborted();
+        checkDeadline();
         let result;
         try {
           result = await acquire();
@@ -99,14 +120,13 @@ export function createLaunchGate({ dataDir, profile, account, tenantId, scope, t
           sourceFailure = error;
           if (!signal.aborted && !error?.localFailure) {
             const failures = Math.min(5, (row?.failures ?? 0) + 1);
-            const repairCode = needsSignIn(error) ? error.code : null;
+            // A session's private staging directory can be the source of a
+            // cache error. Never transfer that session's repair latch to peers.
+            const repairCode = SHARED_REPAIR_CODES.includes(error?.code) ? error.code : null;
             const delay = repairCode ? MAX_PAUSE_MS : Math.min(MAX_PAUSE_MS, 30_000 * 2 ** (failures - 1));
             retryAt = clock() + delay;
             db.prepare("INSERT OR REPLACE INTO cooldown VALUES (1, ?, ?, ?)").run(failures, retryAt, repairCode);
             db.exec("COMMIT");
-            if (error instanceof Error && Object.isExtensible(error) && !Object.hasOwn(error, "retryAfterMs")) {
-              error.retryAfterMs = delay;
-            }
           }
           throw error;
         }
@@ -118,11 +138,7 @@ export function createLaunchGate({ dataDir, profile, account, tenantId, scope, t
     } catch (error) {
       if (signal.aborted) throw new Error("Azure authorization was cancelled");
       if (error?.code === "AGENT_RELAY_AUTH_DEFERRED" || sourceFailure === error || needsSignIn(error)) throw error;
-      if (error?.code === "ERR_UNKNOWN_BUILTIN_MODULE") {
-        throw Object.assign(new Error("Managed relay authorization needs node:sqlite. Use Node 22.13 or later with SQLite enabled."), {
-          code: "AGENT_RELAY_AUTH_COORDINATION", retryable: false,
-        });
-      }
+      if (error?.code === "AGENT_RELAY_AUTH_COORDINATION") throw error;
       throw Object.assign(new Error("Relay could not coordinate Azure authorization. Check access to the local Relay data directory."), {
         code: "AGENT_RELAY_AUTH_COORDINATION", retryable: false,
       });

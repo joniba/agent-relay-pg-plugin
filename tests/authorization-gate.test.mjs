@@ -83,7 +83,7 @@ test("a missing executable cannot back off a different session with a valid laun
   });
   t.after(() => missing.close());
   await assert.rejects(missing.get(), { localFailure: true, retryable: false });
-  const healthy = provider(t, { ...options, timeoutMs: 100 }, async () => ({ token: "own-result" }));
+  const healthy = provider(t, { ...options, timeoutMs: 15_000 }, async () => ({ token: "own-result" }));
   assert.equal(await healthy.get(), "own-result");
 });
 
@@ -167,6 +167,7 @@ test("a managed renewal needing repair is announced once, without another helper
     if (++calls === 1) return { token: "fixture" };
     throw Object.assign(new Error("synthetic private detail"), { code: "AGENT_RELAY_AUTH_SIGN_IN", retryable: false });
   });
+
   await p.get();
   await assert.rejects(p.get(), /synthetic/);
   await assert.rejects(p.get(), /synthetic/);
@@ -176,6 +177,48 @@ test("a managed renewal needing repair is announced once, without another helper
   assert.equal(terminal.length, 1);
   assert.match(terminal[0], /repair/);
   assert.doesNotMatch(terminal[0], /private|fixture/);
+});
+
+test("a busy helper defers a renewal without waiting for the owner to finish", { timeout: 20_000 }, async t => {
+  const options = fixture(t);
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const owner = provider(t, options, () => { entered.resolve(); return release.promise; });
+  let launches = 0;
+  const peer = provider(t, options, async () => ({ token: `peer-${++launches}` }));
+  assert.equal(await peer.get(), "peer-1");
+  const active = owner.get();
+  await entered.promise;
+  try {
+    await assert.rejects(peer.get(), { code: "AGENT_RELAY_AUTH_DEFERRED" });
+    assert.equal(launches, 1);
+  } finally {
+    release.resolve({ token: "owner" });
+    await active;
+  }
+  assert.equal(await peer.get(), "peer-2");
+});
+
+test("a private cache failure cannot latch a peer, and an expired response cannot clear its cooldown", async t => {
+  let now = 0;
+  const options = { ...fixture(t), clock: () => now };
+  const bad = provider(t, options, () => {
+    throw Object.assign(new Error("staged copy failed"), { code: "AGENT_RELAY_AUTH_CACHE", retryable: false });
+  });
+  let launches = 0;
+  const good = provider(t, options, async () => {
+    if (++launches === 2) return { token: "expired", expiresOnTimestamp: now - 1 };
+    return { token: "valid" };
+  });
+  await good.get();
+  await assert.rejects(bad.get(), { code: "AGENT_RELAY_AUTH_CACHE" });
+  await assert.rejects(good.get(), { code: "AGENT_RELAY_AUTH_DEFERRED", retryAfterMs: 30_000 });
+  now += 30_000;
+  await assert.rejects(good.get(), /expired/);
+  await assert.rejects(good.get(), { code: "AGENT_RELAY_AUTH_DEFERRED", retryAfterMs: 60_000 });
+  now += 60_000;
+  assert.equal(await good.get(), "valid");
+  assert.equal(launches, 3);
 });
 
 test("separate Node processes contend for one managed-profile launch and a crash releases it", { timeout: 60_000 }, async t => {

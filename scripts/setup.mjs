@@ -6,7 +6,8 @@ import { connectionOptions, driverEnvironmentKeys, driverOptions } from "../conn
 import { createAzureEntraCredentials } from "../credentials/azure/index.mjs";
 import { CACHE_FILE } from "../credentials/azure/windows-cache.mjs";
 import { SIGN_IN_REQUIRED, WRONG_ACCOUNT } from "../credentials/azure/cli-token-source.mjs";
-import { CACHE_ERROR, REPAIR_COMMAND } from "../credentials/azure/profile.mjs";
+import { CACHE_ERROR, isManagedAzureProfile, MANAGED_PROFILE, managedAzureProfileRoot, REPAIR_COMMAND } from "../credentials/azure/profile.mjs";
+import { coordinationRuntime } from "../credentials/azure/launch-gate.mjs";
 
 export const ACCOUNT = "AGENT_RELAY_AZURE_ACCOUNT";
 export const TENANT = "AGENT_RELAY_AZURE_TENANT";
@@ -98,6 +99,10 @@ export async function checkConnection(env, {
 } = {}) {
   signal?.throwIfAborted();
   const options = validateConnection(env);
+  if (!env.AGENT_RELAY_PG_PASSWORD &&
+      isManagedAzureProfile(env[PROFILE], env[MANAGED_PROFILE], process.platform, managedAzureProfileRoot(env))) {
+    await coordinationRuntime();
+  }
   const credentials = env.AGENT_RELAY_PG_PASSWORD ? null :
     getCredentials({ env, tenantId: env[TENANT] });
   let password = env.AGENT_RELAY_PG_PASSWORD;

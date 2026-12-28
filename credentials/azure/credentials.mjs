@@ -80,15 +80,19 @@ export function createAzureEntraCredentials({
         acquiring = Promise.resolve().then(async () => {
           if (closed) throw new Error("Azure authorization provider is closed");
           const started = clock();
-          const acquire = () => {
+          const acquire = async () => {
             log("authorization request started");
-            return source.getToken(scope);
+            const result = await source.getToken(scope);
+            if (!result?.token) throw new Error("azure-entra credentials: token acquisition returned no token");
+            if (typeof result.expiresOnTimestamp === "number" && result.expiresOnTimestamp <= clock()) {
+              throw new Error("Azure authorization returned an expired token");
+            }
+            return result;
           };
           try {
             const result = gate
               ? await gate(acquire, stop.signal, !authorized)
               : await acquire();
-            if (!result?.token) throw new Error("azure-entra credentials: token acquisition returned no token");
             if (closed) throw new Error("Azure authorization provider closed before acquisition finished");
             const remaining = typeof result.expiresOnTimestamp === "number"
               ? result.expiresOnTimestamp - clock()

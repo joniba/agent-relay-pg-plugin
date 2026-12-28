@@ -10,7 +10,6 @@ const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function databaseFailureReason(error) {
   const code = error?.code;
-  if (Number.isFinite(error?.retryAfterMs)) return "authorization retry paused";
   if (["ENOTFOUND", "ECONNREFUSED", "ECONNRESET", "ETIMEDOUT"].includes(code)) {
     return code;
   }
@@ -891,9 +890,6 @@ export function createPostgresTransport({
         } catch (error) {
           if (stopped) return;
           failedPolls++;
-          // Only defer helper launches. A healthy pooled connection can become
-          // available well before the authorization cooldown expires.
-          if (Number.isFinite(error?.retryAfterMs) && failedPolls > 1) return;
           log(`postgres poll failed attempt=${failedPolls} next_retry_ms=${pollDelayMs()} reason=${databaseFailureReason(error)}`, {
             level: "warning",
           });

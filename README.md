@@ -27,7 +27,8 @@ step and elapsed time, including the separate Azure CLI token request after brow
 It checks the saved account and tests the database connection before saving relay settings.
 Then it uses the core installer to install the plugin without replacing a custom status line.
 
-**Requirements:** Node 22.5+, Git, Azure CLI for Azure sign-in, and an existing reachable
+**Requirements:** Node 22.5+ (guided Azure profiles require `node:sqlite`, available by
+default from Node 22.13 on the 22.x line), Git, Azure CLI for Azure sign-in, and an existing reachable
 PostgreSQL database. If you already use a database password, `install` reads it from the saved
 configuration and does not open Azure sign-in. For environment-only automation use the manual path.
 
@@ -98,10 +99,12 @@ not immediately retried at startup.
 Live participating extensions using the same managed Azure profile, account, tenant, scope
 and Relay data directory allow **one authorization helper at a time**. A successful cold start still
 requires one helper per session: no token is handed from one session to another. Start or
-reload sessions one at a time on a slow machine. A waiting request has up to one authorization
-timeout to obtain the turn, separate from the CLI's own deadline. Queue contention counts
+reload sessions one at a time on a slow machine. At startup a waiting request has up to one
+authorization timeout to obtain the turn, separate from the CLI's own deadline. Queue contention counts
 against the existing bounded startup attempts; if startup ultimately fails, reload after
-the other sessions connect.
+the other sessions connect. During renewal a busy lock instead defers the request
+immediately: another poll can reuse a returning connection. If a tool request really
+needs a new connection, retry it after the active authorization finishes.
 
 After a failed acquisition the group pauses new launches for 30, 60, 120, 240, then at most
 300 seconds. A successful acquisition clears the pause. Session-specific launch failures
