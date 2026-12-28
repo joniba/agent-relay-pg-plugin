@@ -144,6 +144,8 @@ test("a helper cooldown never holds back a heartbeat on a newly idle connection"
       return { query: async () => ({ rows: [{ key: "schema_version", value: "2" }] }), release() {} };
     }
     async query(sql) {
+      // pg-pool checks out the idle client on the next tick, not in a microtask.
+      await new Promise(resolve => process.nextTick(resolve));
       if (sql.includes("last_heartbeat")) heartbeats++;
       return { rows: [], rowCount: 1 };
     }
