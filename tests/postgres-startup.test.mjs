@@ -219,6 +219,26 @@ test("failed or stalled startup pool teardown prevents another connection genera
   }
 });
 
+test("stop observes a failed startup pool already being retired by init", async () => {
+  const ending = Promise.withResolvers();
+  const outcome = Promise.withResolvers();
+  class Pool {
+    on() {}
+    async connect() { throw new Error("offline"); }
+    end() { ending.resolve(); return outcome.promise; }
+  }
+  const t = createPostgresTransport({ host: "test.invalid", user: "test", database: "test",
+    loadPg: async () => ({ default: { Pool } }) });
+  const boot = assert.rejects(t.init({ self: { id: "s", name: "s" }, credentials: { get: async () => "fixture" } }), /offline/);
+  await ending.promise;
+  const stopped = t.stop();
+  await new Promise(resolve => setImmediate(resolve));
+  outcome.resolve(false);
+  await boot;
+  assert.equal(await stopped, false);
+  assert.equal(await t.stop(), false);
+});
+
 test("a socket error before checkout resumes cannot escape or start a query", async () => {
   const client = new EventEmitter();
   let discarded = false;

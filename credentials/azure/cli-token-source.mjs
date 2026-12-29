@@ -248,8 +248,15 @@ export function createAzureCliTokenSource({
             }
             stdout += chunk;
           });
+          const retainRepair = text => {
+            if (terminalFailure) return;
+            const failure = commandFailure(text, proc.exitCode);
+            if (failure.retryable === false) terminalFailure = failure;
+          };
           proc.stderr.on("data", chunk => {
-            stderr = (stderr + chunk).slice(-65_536);
+            const combined = stderr + chunk;
+            if (combined.length > 65_536) retainRepair(combined.slice(0, combined.length - 65_536 + 128));
+            stderr = combined.slice(-65_536);
           });
           proc.on("error", error => { launchError = error; });
           proc.once("exit", () => {
@@ -263,7 +270,8 @@ export function createAzureCliTokenSource({
           });
           proc.once("close", code => {
             log(`authorization process exited pid=${proc.pid ?? "unknown"} code=${code ?? "signal"}`);
-            if (terminalFailure) {
+            if (timedOut || code !== 0) retainRepair(stderr);
+            if (terminalFailure && (timedOut || code !== 0) && !cancelled && !closed && !overflow && !launchError) {
               finish(terminalFailure);
             } else if (timedOut) {
               finish(safeError(`Azure authorization exceeded ${timeoutMs}ms; its process has stopped`, {
@@ -311,8 +319,7 @@ export function createAzureCliTokenSource({
           deadline = setTimeout(() => {
             // Preserve definitive repair evidence even if process or pipe
             // shutdown stalls. Still wait for close before releasing ownership.
-            const failure = commandFailure(stderr, proc.exitCode);
-            if (failure.retryable === false) terminalFailure = failure;
+            retainRepair(stderr);
             timedOut = true;
             log(`authorization process timed out pid=${proc.pid ?? "unknown"}`, { level: "warning" });
             stop();

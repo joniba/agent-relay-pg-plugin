@@ -278,6 +278,7 @@ export function createPostgresTransport({
   let migrateClient = null;
   let registrationClient = null;
   let retirementConfirmed = true;
+  let retiringPool = null;
   const stopWaiters = new Set();
   const STOP_SENTINEL = Symbol("stopped");
 
@@ -335,7 +336,7 @@ export function createPostgresTransport({
   }
 
   async function awaitWithDeadline(promise, deadline) {
-    const settled = Promise.resolve(promise).then(() => true, () => false);
+    const settled = Promise.resolve(promise).then(value => value !== false, () => false);
     if (deadline === Infinity) return settled;
     let t;
     try {
@@ -749,7 +750,9 @@ export function createPostgresTransport({
           const failedPool = pool;
           pool = null;
           if (failedPool) {
-            await endPoolBounded(failedPool, computeStopDeadline());
+            retiringPool = endPoolBounded(failedPool, computeStopDeadline());
+            try { await retiringPool; }
+            finally { retiringPool = null; }
             if (!retirementConfirmed) throw err;
           }
           // Deterministic by TYPE or generic non-retryable seam flag, not by
@@ -1122,8 +1125,12 @@ export function createPostgresTransport({
           // shutdown cannot hang indefinitely.
           if (drainPromise) {
             const drained = await awaitWithDeadline(drainPromise, deadline);
-            if (!drained) abortActiveClients();
+            if (!drained) {
+              retirementConfirmed = false;
+              abortActiveClients();
+            }
           }
+          if (retiringPool && !await awaitWithDeadline(retiringPool, deadline)) retirementConfirmed = false;
           await endPoolBounded(currentPool, deadline);
         };
 

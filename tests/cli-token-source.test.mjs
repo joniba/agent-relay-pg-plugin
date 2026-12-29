@@ -82,6 +82,18 @@ test("terminal sign-in evidence survives a stalled helper without early ownershi
   await assert.rejects(pending, error => !error.retryOnDemand && /repair/.test(error.message));
 });
 
+test("repair evidence survives stderr rollover and a deadline between diagnostic chunks", async () => {
+  for (const split of [true, false]) {
+    const h = harness({ timeoutMs: 10 });
+    const pending = h.source.getToken("https://example.invalid/.default");
+    h.child.stderr.emit("data", split ? "AADSTS50" : "AADSTS50020 " + "x".repeat(70_000));
+    await h.killed;
+    if (split) h.child.stderr.emit("data", "020");
+    h.child.emit("close", null);
+    await assert.rejects(pending, error => !error.retryOnDemand && /repair/.test(error.message));
+  }
+});
+
 test("cancellation wins even when the program exits after the original deadline", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const h = harness({ timeoutMs: 15 });
