@@ -72,6 +72,128 @@ test("explicit recovery makes a single attempt even when the database name still
   }
 });
 
+function recoveryFixture({ busyLock, timeout, checkoutError } = {}) {
+  const releases = [];
+  const queries = [];
+  let checkouts = 0;
+  let destroyed = false;
+  const client = new EventEmitter();
+  client.connection = { stream: { destroy() { destroyed = true; } } };
+  client.release = discard => releases.push(Boolean(discard));
+  client.query = async ({ text, query_timeout }) => {
+    assert.equal(query_timeout, 1234);
+    queries.push(text);
+    if (text.includes("pg_try_advisory_xact_lock")) {
+      const n = queries.filter(q => q.includes("pg_try_advisory_xact_lock")).length;
+      if (timeout === n) throw new Error("Query read timeout");
+      return { rows: [{ acquired: n !== busyLock }] };
+    }
+    return { rows: [{ key: "schema_version", value: "2" }] };
+  };
+  class Pool {
+    on() {}
+    async connect() {
+      checkouts++;
+      if (checkoutError) throw checkoutError;
+      return client;
+    }
+    async end() {}
+  }
+  const transport = createPostgresTransport({
+    host: "test.invalid", database: "test", user: "test", recovery: true, connectionTimeoutMillis: 1234,
+    loadPg: async () => ({ default: { Pool } }),
+  });
+  const self = { id: "fixture", name: "fixture" };
+  return {
+    transport, queries, releases, self, checkouts: () => checkouts, destroyed: () => destroyed,
+    init: () => transport.init({ self, credentials: { get: async () => "fixture" } }),
+  };
+}
+
+test("recovery holds one checkout through registration, or discards it on stop", async () => {
+  for (const register of [true, false]) {
+    const f = recoveryFixture();
+    try {
+      await f.init();
+      assert.deepEqual(f.releases, []);
+      if (register) await f.transport.register(f.self);
+      assert.equal(f.checkouts(), 1);
+    } finally { await f.transport.stop(); }
+    assert.deepEqual(f.releases, [!register]);
+  }
+});
+
+test("recovery defers on either busy advisory lock without registering or replacing the client", async () => {
+  for (const busyLock of [1, 2]) {
+    const f = recoveryFixture({ busyLock });
+    try {
+      await assert.rejects(async () => {
+        await f.init();
+        await f.transport.register(f.self);
+      }, { retryOnDemand: true, message: /holds the lock/ });
+      assert.equal(f.queries.at(-1), "ROLLBACK");
+      assert.ok(!f.queries.some(q => q.includes("INSERT INTO agents")));
+      assert.equal(f.checkouts(), 1);
+      assert.deepEqual(f.releases, [true]);
+    } finally { await f.transport.stop(); }
+  }
+});
+
+test("a recovery query timeout destroys the connection without issuing further queries", async () => {
+  const f = recoveryFixture({ timeout: 2 });
+  try {
+    await f.init();
+    await assert.rejects(f.transport.register(f.self), { retryOnDemand: true, message: /query timed out/ });
+    assert.equal(f.destroyed(), true);
+    assert.match(f.queries.at(-1), /pg_try_advisory_xact_lock/);
+    assert.deepEqual(f.releases, [true]);
+  } finally { await f.transport.stop(); }
+});
+
+test("a driver connection deadline without a code is eligible for later recovery", async () => {
+  const f = recoveryFixture({ checkoutError: new Error("Connection terminated due to connection timeout") });
+  try {
+    await assert.rejects(f.init(), { retryOnDemand: true });
+    assert.equal(f.checkouts(), 1);
+  } finally { await f.transport.stop(); }
+});
+
+test("send failures before and after submission are distinguishable and never replayed", async () => {
+  let lookups = 0;
+  let inserts = 0;
+  class Pool {
+    on() {}
+    async query() {
+      if (++lookups === 1) throw new Error("lookup failed");
+      return { rows: [{ id: "peer" }] };
+    }
+    async connect() {
+      return {
+        async query(sql) {
+          if (sql.includes("INSERT INTO messages")) {
+            inserts++;
+            throw new Error("connection lost");
+          }
+          return { rows: [{ key: "schema_version", value: "2" }] };
+        },
+        release() {},
+      };
+    }
+    async end() {}
+  }
+  const transport = createPostgresTransport({
+    host: "test.invalid", database: "test", user: "test", loadPg: async () => ({ default: { Pool } }),
+  });
+  try {
+    await transport.init({ self: { id: "s", name: "s" }, credentials: { get: async () => "fixture" } });
+    const message = { id: "m", from: "s", to: "peer", body: "fixture" };
+    await assert.rejects(transport.send(message), { deliveryUncertain: false, message: "lookup failed" });
+    assert.equal(inserts, 0);
+    await assert.rejects(transport.send(message), error => error.deliveryUncertain !== false && error.message === "connection lost");
+    assert.equal(inserts, 1);
+  } finally { await transport.stop(); }
+});
+
 test("non-retryable authorization failure is terminal without provider-specific error codes", async () => {
   let calls = 0;
   let sleeps = 0;

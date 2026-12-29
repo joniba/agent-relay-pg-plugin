@@ -48,7 +48,7 @@ export default function createPgPlugin(ctx) {
           driverOptions: driverOptions(env),
           machine,
           log,
-          connectMaxAttempts: recovery ? 1 : undefined,
+          recovery,
         }),
     },
     credentials: ({ recovery = false } = {}) =>

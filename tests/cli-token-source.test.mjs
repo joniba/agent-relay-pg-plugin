@@ -50,7 +50,7 @@ test("timeout stops the exact program and prevents another request until it exit
   const pending = h.source.getToken("https://example.invalid/.default");
   const rejected = assert.rejects(
     pending,
-    error => error.code === "AGENT_RELAY_AUTH_TIMEOUT" && error.retryable === false && error.retryOnDemand === true,
+    { code: "AGENT_RELAY_AUTH_TIMEOUT", retryable: false, retryOnDemand: true, authorizationTimedOut: true },
   );
   await h.killed;
   assert.deepEqual(h.kills, ["SIGTERM"]);
@@ -97,6 +97,22 @@ test("invalid output and authorization errors never expose returned token or ide
     h.child.emit("close", code);
     await rejected;
     assert.ok(h.lines.every(line => !/private-test-token|private-user/.test(line)));
+  }
+});
+
+test("network errors allow explicit recovery without exposing stderr or overriding sign-in failures", async () => {
+  for (const login of [false, true]) {
+    const h = harness();
+    const pending = h.source.getToken("https://example.invalid/.default");
+    const rejected = assert.rejects(pending, error => {
+      assert.doesNotMatch(error.message, /fixture-host/);
+      assert.equal(error.retryOnDemand, login ? undefined : true);
+      if (login) assert.match(error.message, /repair/);
+      return true;
+    });
+    h.child.stderr.emit("data", `NameResolutionError fixture-host ${login ? "az login" : ""}`);
+    h.child.emit("close", 1);
+    await rejected;
   }
 });
 

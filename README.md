@@ -100,8 +100,13 @@ On a Relay core with on-demand recovery, follow the retry hint after a temporary
 network failure or a stopped authorization helper. Use `list_relay_agents` once.
 This starts one connection attempt, not a repeating job. If a different session
 owns authorization or a cooldown is active, the attempt defers instead of waiting
-in the startup queue. An admitted helper still has its normal deadline. Wait for
-connection confirmation before using Relay again. A rejected sign-in still needs
+in the startup queue. An admitted helper still has its normal deadline. Recovery
+keeps one database connection through migration and registration. It tries both
+required locks without waiting and stops if either is busy. Each recovery query
+has its own timeout (30 seconds by default), not a total startup deadline.
+A query timeout discards the connection. Normal startup and later polls retain
+their existing behavior. Wait for connection confirmation before using Relay again.
+A rejected sign-in still needs
 `repair`; retrying does not open an interactive login. Older cores require an
 extension reload after a failed startup.
 

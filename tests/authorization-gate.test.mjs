@@ -24,7 +24,7 @@ function provider(t, options, getToken) {
 }
 
 const timeout = () => Object.assign(new Error("Azure authorization exceeded the deadline"), {
-  retryable: false, code: "AGENT_RELAY_AUTH_TIMEOUT",
+  retryable: false, retryOnDemand: true, code: "AGENT_RELAY_AUTH_TIMEOUT",
 });
 
 test("same-profile sessions serialize launches; each gets its own result and a local cache hit", async t => {
@@ -155,7 +155,7 @@ test("one timeout suppresses retries from tools and peers, then a successful ros
   assert.equal(await peers[1].get(), "fixture");
   assert.equal(launches, 9);
   failing = true;
-  await assert.rejects(peers[0].get(), { code: "AGENT_RELAY_AUTH_TIMEOUT" });
+  await assert.rejects(peers[0].get(), { code: "AGENT_RELAY_AUTH_TIMEOUT", retryAfterMs: 30_000 });
   await assert.rejects(peers[0].get(), { retryAfterMs: 30_000 });
 });
 

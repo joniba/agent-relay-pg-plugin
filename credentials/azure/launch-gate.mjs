@@ -67,7 +67,7 @@ export function createLaunchGate({ dataDir, profile, account, tenantId, scope, t
     let sourceFailure;
     const checkDeadline = () => {
       if (performance.now() >= until) {
-        throw deferred("Timed out waiting for relay authorization. If startup fails, reload extensions after the other sessions connect.", 6000);
+        throw deferred("Timed out waiting for relay authorization. Retry after the other sessions connect.", 6000);
       }
     };
     try {
@@ -127,6 +127,7 @@ export function createLaunchGate({ dataDir, profile, account, tenantId, scope, t
             retryAt = clock() + delay;
             db.prepare("INSERT OR REPLACE INTO cooldown VALUES (1, ?, ?, ?)").run(failures, retryAt, repairCode);
             db.exec("COMMIT");
+            if (error?.retryOnDemand === true) error.retryAfterMs = delay;
           }
           throw error;
         }

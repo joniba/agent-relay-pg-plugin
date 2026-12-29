@@ -8,6 +8,27 @@
 
 const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// The driver does not supply a network code on these connection failures.
+const connectionFailures = new Set([
+  "timeout exceeded when trying to connect",
+  "Connection terminated due to connection timeout",
+  "Connection terminated unexpectedly",
+  "timeout expired",
+]);
+
+async function acquireStartupLock(client, key, recovery) {
+  if (!recovery) {
+    await client.query("SELECT pg_advisory_xact_lock($1)", [key]);
+    return;
+  }
+  const result = await client.query("SELECT pg_try_advisory_xact_lock($1) AS acquired", [key]);
+  if (result.rows[0]?.acquired !== true) {
+    throw Object.assign(new Error("Another database startup holds the lock. Retry when it finishes."), {
+      retryOnDemand: true,
+    });
+  }
+}
+
 function databaseFailureReason(error) {
   const code = error?.code;
   if (error?.authorizationDeferred === true) return "authorization deferred";
@@ -98,6 +119,7 @@ const VALID_ATTRIBUTES = VALID_ATTRIBUTES_OF();
  * @param {number} [opts.connectMaxAttempts]    How many times init() retries the
  *   initial connect before giving up (default 3). A deterministic schema-version
  *   error is never retried.
+ * @param {boolean} [opts.recovery] Explicit reconnect: use one client through initial registration.
  * @param {number[]} [opts.connectBackoffsMs]   Backoff before each retry (default
  *   [2000, 4000]); index i is the wait after attempt i+1.
  * @param {(ms: number) => Promise<void>} [opts.sleep]   Backoff sleep (injectable for tests).
@@ -132,6 +154,7 @@ export function createPostgresTransport({
   port = 5432,
   connectionTimeoutMillis = 30000,
   connectMaxAttempts = 3,
+  recovery = false,
   connectBackoffsMs = [2000, 4000],
   maxLifetimeSeconds = 2400 + Math.floor(Math.random() * 600),
   sleep = defaultSleep,
@@ -189,6 +212,7 @@ export function createPostgresTransport({
   let onRegistered;
   const activeClients = new Set();
   let migrateClient = null;
+  let registrationClient = null;
   const stopWaiters = new Set();
   const STOP_SENTINEL = Symbol("stopped");
 
@@ -232,6 +256,33 @@ export function createPostgresTransport({
     const targets = new Set(activeClients);
     if (migrateClient) targets.add(migrateClient);
     for (const client of targets) abortClient(client);
+  }
+
+  // Scope the driver's per-query timeout to recovery, never to later pool users.
+  function recoveryCheckout(client) {
+    let failure;
+    const failed = error => { failure ??= error; };
+    client.on?.("error", failed);
+    return {
+      async query(text, values) {
+        if (failure) throw failure;
+        try {
+          return await client.query({ text, values, query_timeout: connectionTimeoutMillis || 30_000 });
+        } catch (error) {
+          if (error.message === "Query read timeout") {
+            // A read timeout alone does not cancel the statement on the server.
+            failure = Object.assign(new Error("Database recovery query timed out."), { retryOnDemand: true });
+            abortClient(client);
+            throw failure;
+          }
+          throw error;
+        }
+      },
+      release(discard) {
+        client.off?.("error", failed);
+        client.release(discard || Boolean(failure) || undefined);
+      },
+    };
   }
 
   function abortConnectingClients() {
@@ -413,7 +464,9 @@ export function createPostgresTransport({
     deregistered = false; // coming online (clears a prior intentional offline)
     const candidates =
       Array.isArray(identity.candidates) && identity.candidates.length ? identity.candidates : null;
-    const client = await poolConnect();
+    const recovering = registrationClient !== null;
+    const client = registrationClient ?? await poolConnect();
+    registrationClient = null;
     let inTransaction = false;
     let committed = false;
     let failed = false;
@@ -422,7 +475,7 @@ export function createPostgresTransport({
       await client.query("BEGIN");
       inTransaction = true;
       // Serialize alias acquisition across ALL machines (released at COMMIT).
-      await client.query("SELECT pg_advisory_xact_lock($1)", [ALIAS_LOCK_KEY]);
+      await acquireStartupLock(client, ALIAS_LOCK_KEY, recovering);
       let name = identity.name;
       if (candidates) {
         const taken = new Set(
@@ -586,7 +639,7 @@ export function createPostgresTransport({
       // fast-fail — with a bounded backoff. A DETERMINISTIC schema failure
       // (SchemaTooNewError) can't heal, so it is NOT retried. On terminal
       // failure the error propagates so the entry marks the relay inactive.
-      const attempts = Math.max(1, connectMaxAttempts);
+      const attempts = recovery ? 1 : Math.max(1, connectMaxAttempts);
       let startupDeferred = false;
       for (let attempt = 1; attempt <= attempts; attempt++) {
         if (stopped) throw new Error("postgres transport stopped during initialization");
@@ -631,10 +684,14 @@ export function createPostgresTransport({
           const connectionStarted = Date.now();
           migrating = true;
           try {
+            const retained = recovery ? recoveryCheckout(await pool.connect()) : null;
             await migrate(pool, log, {
+              retained,
               onClient: (client) => { migrateClient = client; },
               isStopped: () => stopped,
             });
+            if (stopped) retained?.release(true);
+            else registrationClient = retained;
           } finally {
             migrating = false;
           }
@@ -655,6 +712,10 @@ export function createPostgresTransport({
           // provider-specific error codes or message text.
           const deterministic = err instanceof SchemaTooNewError ||
             err?.retryable === false || stopped;
+          if (!deterministic && err instanceof Error && !err.code && err.retryOnDemand === undefined &&
+              connectionFailures.has(err.message)) {
+            err.retryOnDemand = true;
+          }
           const isFinal = attempt === attempts;
           if (err?.authorizationDeferred === true) {
             // Core reports the final failure to the user. Waiting for another
@@ -787,43 +848,56 @@ export function createPostgresTransport({
     },
 
     async send(message) {
-      // Exact id resolves a KNOWN agent even if offline/stale (durable delivery
-      // to an away machine); a NAME resolves only a LIVE agent (never a freed
-      // alias), most-recently-heartbeating wins. `device_name` is carried for
-      // diagnostics (logging the target machine of a cross-machine send).
-      let recipient = (
-        await poolQuery("SELECT id, device_name FROM agents WHERE id = $1", [message.to])
-      ).rows[0];
-      if (!recipient) {
-        recipient = (
-          await poolQuery(
-            `SELECT id, device_name FROM agents
-             WHERE name = $1 AND online AND last_heartbeat >= now() - make_interval(secs => $2)
-             ORDER BY last_heartbeat DESC LIMIT 1`,
-            [message.to, staleSecs],
-          )
+      let client;
+      let values;
+      try {
+        // Exact IDs include away sessions; names resolve only to a live agent.
+        let recipient = (
+          await poolQuery("SELECT id, device_name FROM agents WHERE id = $1", [message.to])
         ).rows[0];
-      }
-      if (!recipient) {
-        log(`postgres: send rejected — no live recipient for "${message.to}"`);
-        return { accepted: false, error: `no such agent: ${message.to}` };
+        if (!recipient) {
+          recipient = (
+            await poolQuery(
+              `SELECT id, device_name FROM agents
+               WHERE name = $1 AND online AND last_heartbeat >= now() - make_interval(secs => $2)
+               ORDER BY last_heartbeat DESC LIMIT 1`,
+              [message.to, staleSecs],
+            )
+          ).rows[0];
+        }
+        if (!recipient) {
+          log(`postgres: send rejected — no live recipient for "${message.to}"`);
+          return { accepted: false, error: `no such agent: ${message.to}` };
+        }
+        values = [
+          message.id, message.from, message.to, recipient.id, message.body,
+          message.ts, message.inReplyTo ?? null, JSON.stringify(message.meta ?? {}),
+        ];
+        client = await poolConnect();
+      } catch (error) {
+        throw Object.assign(new Error(error?.message ?? "Message preparation failed", { cause: error }), {
+          deliveryUncertain: false,
+        });
       }
 
-      await poolQuery(
-        `INSERT INTO messages (id, from_name, to_target, recipient_id, body, ts, in_reply_to, meta, status)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending')`,
-        [
-          message.id,
-          message.from,
-          message.to,
-          recipient.id,
-          message.body,
-          message.ts, // preserve the sender's creation timestamp (parity with SQLite)
-          message.inReplyTo ?? null,
-          JSON.stringify(message.meta ?? {}),
-        ],
-      );
-      return { accepted: true, id: message.id };
+      // After submission a disconnect can hide a committed INSERT.
+      let failed = false;
+      const onError = () => { failed = true; };
+      client.on?.("error", onError);
+      try {
+        await client.query(
+          `INSERT INTO messages (id, from_name, to_target, recipient_id, body, ts, in_reply_to, meta, status)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending')`,
+          values,
+        );
+        return { accepted: true, id: message.id };
+      } catch (error) {
+        failed = true;
+        throw error;
+      } finally {
+        client.off?.("error", onError);
+        client.release(failed || undefined);
+      }
     },
 
     startReceiving(onMessage) {
@@ -983,6 +1057,8 @@ export function createPostgresTransport({
         // race to run pool teardown ahead of stop().
         const currentPool = pool;
         pool = null;
+        registrationClient?.release(true);
+        registrationClient = null;
         if (migrating) {
           abortActiveClients();
         } else {
@@ -1060,8 +1136,8 @@ export const MIN_READER_SCHEMA = 1;
  * @param {import('pg').Pool} pool
  * @param {Logger} log
  */
-export async function migrate(pool, log = () => {}, { onClient, isStopped } = {}) {
-  const client = await pool.connect();
+export async function migrate(pool, log = () => {}, { onClient, isStopped, retained } = {}) {
+  const client = retained ?? await pool.connect();
   onClient?.(client);
   let inTransaction = false;
   let failed = false;
@@ -1069,7 +1145,7 @@ export async function migrate(pool, log = () => {}, { onClient, isStopped } = {}
     if (isStopped?.()) throw new Error("postgres transport stopped during initialization");
     await client.query("BEGIN");
     inTransaction = true;
-    await client.query("SELECT pg_advisory_xact_lock($1)", [MIGRATE_LOCK_KEY]);
+    await acquireStartupLock(client, MIGRATE_LOCK_KEY, Boolean(retained));
     await client.query(
       `CREATE TABLE IF NOT EXISTS agent_relay_meta (key text PRIMARY KEY, value text NOT NULL)`,
     );
@@ -1168,6 +1244,6 @@ export async function migrate(pool, log = () => {}, { onClient, isStopped } = {}
     throw err;
   } finally {
     onClient?.(null);
-    client.release(failed || undefined);
+    if (!retained || failed) client.release(failed || undefined);
   }
 }
