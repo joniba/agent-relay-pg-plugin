@@ -240,6 +240,9 @@ export function createPostgresTransport({
   if (!database) throw new Error("postgres transport requires a database");
 
   const POOL_MAX = 4;
+  if (recovery && (!Number.isFinite(connectionTimeoutMillis) || connectionTimeoutMillis <= 0)) {
+    connectionTimeoutMillis = 30_000;
+  }
   const pooledRetryLimitMs = 20_000;
   const prefetchTtlMs = Math.min(Math.max(connectionTimeoutMillis, 15_000), 60_000);
   const staleSecs = staleMs / 1000;
@@ -722,7 +725,7 @@ export function createPostgresTransport({
           const connectionStarted = Date.now();
           migrating = true;
           try {
-            const retained = recovery ? checkedOutClient(await pool.connect(), connectionTimeoutMillis || 30_000, abortClient) : null;
+            const retained = recovery ? checkedOutClient(await pool.connect(), connectionTimeoutMillis, abortClient) : null;
             await migrate(pool, log, {
               retained,
               onClient: (client) => { migrateClient = client; },
@@ -933,8 +936,8 @@ export function createPostgresTransport({
         failed = true;
         // Explicit server rejections of the statement, not a lost acknowledgement.
         if (pg.DatabaseError && error instanceof pg.DatabaseError &&
-            (/^(?:(?:22|23|42)[0-9A-Z]{3}|40001|40P01|25006|55P03)$/.test(error.code) || statementTimeout(error))) {
-          return { accepted: false, error: `Database rejected the message (${databaseFailureReason(error)})` };
+            /^(?:(?:22|23|42)[0-9A-Z]{3}|40001|40P01|25006|55P03|57014|P0001)$/.test(error.code)) {
+          return { accepted: false, error: `Database rejected the message (SQLSTATE ${error.code})` };
         }
         throw error;
       } finally {

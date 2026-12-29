@@ -126,9 +126,11 @@ function commandFailure(stderr, code) {
   const login = /\baz login\b|interaction_required|login required/i.test(stderr) ||
     ["AADSTS50058", "AADSTS50076", "AADSTS50173", "AADSTS70043", "AADSTS700082"].includes(aad);
   const wrongAccount = aad === "AADSTS50020";
-  const networkFailure = !aad && /\b(?:NameResolutionError|ConnectTimeoutError|ReadTimeoutError|Temporary failure in name resolution|getaddrinfo failed)\b/i.test(stderr);
+  const timedOut = !aad && /\b(?:ConnectTimeoutError|ReadTimeoutError)\b/i.test(stderr);
+  const networkFailure = !aad && /\b(?:NameResolutionError|Temporary failure in name resolution|getaddrinfo failed)\b/i.test(stderr);
   const props = wrongAccount ? { code: WRONG_ACCOUNT, retryable: false } :
     login ? { code: SIGN_IN_REQUIRED, retryable: false } :
+    timedOut ? { retryOnDemand: true, recoveryKind: "authorization-timeout" } :
     networkFailure ? { retryOnDemand: true, recoveryKind: "network" } : undefined;
   return safeError(
     `Azure authorization failed (exit ${code ?? "unknown"}${aad ? `, ${aad}` : ""}` +
@@ -171,6 +173,7 @@ export function createAzureCliTokenSource({
         let killDeadline = null;
         let proc = null;
         let exited = false;
+        let failedBeforeDeadline = false;
         let cache;
         const destroyPipes = () => {
           proc?.stdout?.destroy?.();
@@ -249,8 +252,9 @@ export function createAzureCliTokenSource({
             stderr = (stderr + chunk).slice(-65_536);
           });
           proc.on("error", error => { launchError = error; });
-          proc.once("exit", () => {
+          proc.once("exit", code => {
             exited = true;
+            failedBeforeDeadline = !timedOut && Number.isInteger(code) && code !== 0;
             clearTimeout(killDeadline);
             if (timedOut || cancelled || closed || overflow) {
               // Destroy local pipe ends once the owned process has exited so a
@@ -260,7 +264,10 @@ export function createAzureCliTokenSource({
           });
           proc.once("close", code => {
             log(`authorization process exited pid=${proc.pid ?? "unknown"} code=${code ?? "signal"}`);
-            if (timedOut) {
+            const failure = failedBeforeDeadline ? commandFailure(stderr, code) : null;
+            if (timedOut && failure?.retryable === false) {
+              finish(failure);
+            } else if (timedOut) {
               finish(safeError(`Azure authorization exceeded ${timeoutMs}ms; its process has stopped`, {
                 code: "AGENT_RELAY_AUTH_TIMEOUT",
                 retryable: false,
@@ -275,7 +282,7 @@ export function createAzureCliTokenSource({
             } else if (launchError) {
               finish(safeError(`Azure authorization program could not start (${launchError.code ?? launchError.name})`, { localFailure: true }));
             } else if (code !== 0) {
-              finish(commandFailure(stderr, code));
+              finish(failure ?? commandFailure(stderr, code));
             } else {
               let result;
               try {

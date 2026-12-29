@@ -42,6 +42,7 @@ export default function createPgPlugin(ctx) {
     name: "agent-relay-pg",
     transport: {
       id: "postgres",
+      supportsExplicitRecovery: true,
       create: ({ log, recovery = false } = {}) =>
         createPostgresTransport({
           ...connectionOptions(env),

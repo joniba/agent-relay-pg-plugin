@@ -60,6 +60,26 @@ test("timeout stops the exact program and prevents another request until it exit
   await rejected;
 });
 
+test("a failed exit before delayed pipe closure preserves terminal sign-in guidance", async () => {
+  const h = harness({ timeoutMs: 25 });
+  h.child.stdout.destroy = () => {};
+  h.child.stderr.destroy = () => h.child.emit("close", 1);
+  const pending = h.source.getToken("https://example.invalid/.default");
+  h.child.stderr.emit("data", "AADSTS50076: az login required");
+  h.child.emit("exit", 1, null);
+  await assert.rejects(pending, error =>
+    error.retryable === false && !error.retryOnDemand && /repair/.test(error.message));
+  assert.deepEqual(h.kills, []);
+});
+
+test("CLI request deadlines are distinct from generic network failures", async () => {
+  const h = harness();
+  const pending = h.source.getToken("https://example.invalid/.default");
+  h.child.stderr.emit("data", "ConnectTimeoutError");
+  h.child.emit("close", 1);
+  await assert.rejects(pending, { retryOnDemand: true, recoveryKind: "authorization-timeout" });
+});
+
 test("closing during acquisition stops the program and reports cancellation", async () => {
   const h = harness();
   const pending = h.source.getToken("https://example.invalid/.default");

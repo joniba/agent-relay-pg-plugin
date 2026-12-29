@@ -159,6 +159,14 @@ test("one timeout suppresses retries from tools and peers, then a successful ros
   await assert.rejects(peers[0].get(), { retryAfterMs: 30_000 });
 });
 
+test("frozen provider failures keep their explicit retry policy and cause during cooldown", async t => {
+  const error = Object.freeze(Object.assign(timeout(), { recoveryKind: "authorization-timeout" }));
+  const p = provider(t, fixture(t), async () => { throw error; });
+  await assert.rejects(p.get(), failure =>
+    failure.cause === error && failure.code === error.code && failure.retryable === false &&
+    failure.retryOnDemand === true && failure.recoveryKind === error.recoveryKind && failure.retryAfterMs === 30_000);
+});
+
 test("a managed renewal needing repair is announced once, without another helper per peer", async t => {
   const options = fixture(t);
   let calls = 0;

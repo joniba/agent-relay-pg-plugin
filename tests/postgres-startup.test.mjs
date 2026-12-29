@@ -72,7 +72,7 @@ test("explicit recovery makes a single attempt even when the database name still
   }
 });
 
-function recoveryFixture({ busyLock, timeout, checkoutError } = {}) {
+function recoveryFixture({ busyLock, timeout, checkoutError, connectionTimeoutMillis = 1234 } = {}) {
   const releases = [];
   const queries = [];
   let checkouts = 0;
@@ -81,7 +81,7 @@ function recoveryFixture({ busyLock, timeout, checkoutError } = {}) {
   client.connection = { stream: { destroy() { destroyed = true; } } };
   client.release = discard => releases.push(Boolean(discard));
   client.query = async ({ text, query_timeout }) => {
-    assert.equal(query_timeout, 1234);
+    assert.equal(query_timeout, connectionTimeoutMillis || 30_000);
     queries.push(text);
     if (text.includes("pg_try_advisory_xact_lock")) {
       const n = queries.filter(q => q.includes("pg_try_advisory_xact_lock")).length;
@@ -91,6 +91,7 @@ function recoveryFixture({ busyLock, timeout, checkoutError } = {}) {
     return { rows: [{ key: "schema_version", value: "2" }] };
   };
   class Pool {
+    constructor(options) { assert.equal(options.connectionTimeoutMillis, connectionTimeoutMillis || 30_000); }
     on() {}
     async connect() {
       checkouts++;
@@ -100,7 +101,7 @@ function recoveryFixture({ busyLock, timeout, checkoutError } = {}) {
     async end() {}
   }
   const transport = createPostgresTransport({
-    host: "test.invalid", database: "test", user: "test", recovery: true, connectionTimeoutMillis: 1234,
+    host: "test.invalid", database: "test", user: "test", recovery: true, connectionTimeoutMillis,
     loadPg: async () => ({ default: { Pool } }),
   });
   const self = { id: "fixture", name: "fixture" };
@@ -112,7 +113,7 @@ function recoveryFixture({ busyLock, timeout, checkoutError } = {}) {
 
 test("recovery holds one checkout through registration, or discards it on stop", async () => {
   for (const register of [true, false]) {
-    const f = recoveryFixture();
+    const f = recoveryFixture({ connectionTimeoutMillis: register ? 0 : 1234 });
     try {
       await f.init();
       assert.deepEqual(f.releases, []);
@@ -316,14 +317,14 @@ test("send failures before and after submission are distinguishable and never re
     assert.equal(inserts, 0);
     await assert.rejects(transport.send(message), error => error.deliveryUncertain !== false && error.message === "connection lost");
     assert.equal(inserts, 1);
-    for (const code of ["42501", "40001", "55P03", "57014"]) {
-      const text = code === "57014" ? "canceling statement due to statement timeout" : "rejected";
+    for (const code of ["42501", "40001", "55P03", "57014", "P0001"]) {
+      const text = code === "57014" ? "canceling statement due to user request" : "rejected";
       rejection = Object.assign(new DatabaseError(text, 0, "error"), { severity: "FEHLER", code });
       const rejected = await transport.send({ ...message, id: `rejected-${code}` });
       assert.equal(rejected.accepted, false);
       assert.ok(rejected.error.includes(code));
     }
-    assert.equal(inserts, 5);
+    assert.equal(inserts, 6);
   } finally { await transport.stop(); }
 });
 
