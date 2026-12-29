@@ -42,18 +42,19 @@ export default function createPgPlugin(ctx) {
     name: "agent-relay-pg",
     transport: {
       id: "postgres",
-      create: ({ log } = {}) =>
+      create: ({ log, recovery = false } = {}) =>
         createPostgresTransport({
           ...connectionOptions(env),
           driverOptions: driverOptions(env),
           machine,
           log,
+          connectMaxAttempts: recovery ? 1 : undefined,
         }),
     },
-    credentials: () =>
+    credentials: ({ recovery = false } = {}) =>
       env.AGENT_RELAY_PG_PASSWORD
         ? createEnvPasswordCredentials({ env })
-        : createAzureEntraCredentials({ tenantId: env.AGENT_RELAY_AZURE_TENANT, env, log, dataDir: ctx?.dataDir }),
+        : createAzureEntraCredentials({ tenantId: env.AGENT_RELAY_AZURE_TENANT, env, log, dataDir: ctx?.dataDir, recovery }),
     interceptors: [
       {
         // Stamp the SENDER's machine onto the opaque meta bag (round-tripped by the

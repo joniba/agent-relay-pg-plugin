@@ -190,6 +190,8 @@ test("a busy helper defers a renewal without waiting for the owner to finish", {
   const active = owner.get();
   await entered.promise;
   try {
+    const retry = provider(t, { ...options, recovery: true }, () => assert.fail("recovery bypassed the busy owner"));
+    await assert.rejects(retry.get(), { authorizationDeferred: true, retryAfterMs: 6000 });
     await assert.rejects(peer.get(), { code: "AGENT_RELAY_AUTH_DEFERRED" });
     assert.equal(launches, 1);
   } finally {

@@ -3,6 +3,7 @@ import { createServer } from "node:net";
 import { mock, test } from "node:test";
 import assert from "node:assert/strict";
 import { createPostgresTransport } from "../transport/postgres.mjs";
+import createPgPlugin from "../index.mjs";
 
 test("authorization finishes before a pool is created and the initial password is consumed once", async () => {
   let announce;
@@ -42,6 +43,31 @@ test("authorization finishes before a pool is created and the initial password i
     assert.equal(calls, 2);
     await transport.stop();
   } finally {
+    replacement.restore();
+  }
+});
+
+test("explicit recovery makes a single attempt even when the database name still cannot resolve", async () => {
+  let attempts = 0;
+  const replacement = mock.module("pg", { defaultExport: { Pool: class {
+    on() {}
+    async connect() {
+      attempts++;
+      throw Object.assign(new Error("lookup failed"), { code: "ENOTFOUND" });
+    }
+    async end() {}
+  } } });
+  const plugin = createPgPlugin({ env: {
+    AGENT_RELAY_PG_HOST: "test.invalid", AGENT_RELAY_PG_USER: "test", AGENT_RELAY_PG_DB: "test",
+  } });
+  const transport = plugin.transport.create({ recovery: true });
+  try {
+    await assert.rejects(transport.init({
+      self: { id: "test", name: "test" }, credentials: { get: async () => "test-token" },
+    }), { code: "ENOTFOUND" });
+    assert.equal(attempts, 1);
+  } finally {
+    await transport.stop();
     replacement.restore();
   }
 });

@@ -56,11 +56,12 @@ function authorizationFailureReason(error) {
  *   instead of relying on the `az` default context. Ignored when a `credential`
  *   is injected.
  * @param {string|null} [opts.dataDir] Relay state directory. Omitted for independent setup probes.
+ * @param {boolean} [opts.recovery] Explicit retries defer rather than queue behind another helper.
  * @returns {CredentialProvider}
  */
 export function createAzureEntraCredentials({
   credential, scope = PG_AAD_SCOPE, tenantId, env = process.env,
-  log = () => {}, clock = Date.now, timeoutMs, dataDir,
+  log = () => {}, clock = Date.now, timeoutMs, dataDir, recovery = false,
 } = {}) {
   const managed = usesManagedProfile(env);
   const deadline = timeoutMs ?? (managed && process.platform === "win32" ? 300_000 : AUTHORIZATION_TIMEOUT_MS);
@@ -100,7 +101,7 @@ export function createAzureEntraCredentials({
           };
           try {
             const result = gate
-              ? await gate(acquire, stop.signal, !authorized)
+              ? await gate(acquire, stop.signal, !authorized && !recovery)
               : await acquire();
             if (closed) throw new Error("Azure authorization provider closed before acquisition finished");
             const remaining = typeof result.expiresOnTimestamp === "number"

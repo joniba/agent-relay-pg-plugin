@@ -262,6 +262,7 @@ export function createAzureCliTokenSource({
               finish(safeError(`Azure authorization exceeded ${timeoutMs}ms; its process has stopped`, {
                 code: "AGENT_RELAY_AUTH_TIMEOUT",
                 retryable: false,
+                retryOnDemand: true,
               }));
             } else if (cancelled || closed) {
               finish(safeError("Azure authorization was cancelled; its process has stopped"));

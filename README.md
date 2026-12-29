@@ -94,6 +94,17 @@ Each session reuses its own in-memory token until five minutes before the report
 Azure CLI manages its own sign-in cache. A failed sign-in or a timed-out CLI process is
 not immediately retried at startup.
 
+### Retrying a failed startup
+
+On a Relay core with on-demand recovery, follow the retry hint after a temporary
+network failure or a stopped authorization helper. Use `list_relay_agents` once.
+This starts one connection attempt, not a repeating job. If a different session
+owns authorization or a cooldown is active, the attempt defers instead of waiting
+in the startup queue. An admitted helper still has its normal deadline. Wait for
+connection confirmation before using Relay again. A rejected sign-in still needs
+`repair`; retrying does not open an interactive login. Older cores require an
+extension reload after a failed startup.
+
 ### Multiple sessions on one machine
 
 Live participating extensions using the same managed Azure profile, account, tenant, scope
