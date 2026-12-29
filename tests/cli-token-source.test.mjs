@@ -94,6 +94,36 @@ test("repair evidence survives stderr rollover and a deadline between diagnostic
   }
 });
 
+test("partial diagnostic codes cannot become terminal at an artificial boundary", async () => {
+  const h = harness({ timeoutMs: 10 });
+  const pending = h.source.getToken("https://example.invalid/.default");
+  h.child.stderr.emit("data", "AADSTS50020");
+  h.child.stderr.emit("data", "1 " + "x".repeat(70_000));
+  await h.killed;
+  h.child.emit("close", null);
+  await assert.rejects(pending, { code: "AGENT_RELAY_AUTH_TIMEOUT", retryOnDemand: true });
+});
+
+test("a termination error does not hide terminal evidence after another diagnostic", async () => {
+  const h = harness({ timeoutMs: 10 });
+  const pending = h.source.getToken("https://example.invalid/.default");
+  h.child.stderr.emit("data", "AADSTS12345 AADSTS50020 " + "x".repeat(70_000));
+  await h.killed;
+  h.child.emit("error", new Error("termination failed"));
+  h.child.emit("close", null);
+  await assert.rejects(pending, error => !error.retryOnDemand && /AADSTS50020.*repair/.test(error.message));
+});
+
+test("closing a provider during timeout cleanup cannot request another launch", async () => {
+  const h = harness({ timeoutMs: 10 });
+  const pending = h.source.getToken("https://example.invalid/.default");
+  await h.killed;
+  const closing = h.source.close();
+  h.child.emit("close", null);
+  await assert.rejects(pending, error => !error.retryOnDemand && /cancelled/.test(error.message));
+  await closing;
+});
+
 test("cancellation wins even when the program exits after the original deadline", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const h = harness({ timeoutMs: 15 });

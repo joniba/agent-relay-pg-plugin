@@ -120,12 +120,19 @@ export function resolveAzureCli(env = process.env, platform = process.platform) 
   throw safeError("Azure authorization: Azure CLI was not found in this session's PATH", { retryable: false, localFailure: true });
 }
 
-function commandFailure(stderr, code) {
-  const aad = stderr.match(/\bAADSTS\d+\b/)?.[0];
-  if (/PersistenceDecryptionError|CryptUnprotectData/i.test(stderr)) return cacheError();
-  const login = /\baz login\b|interaction_required|login required/i.test(stderr) ||
-    ["AADSTS50058", "AADSTS50076", "AADSTS50173", "AADSTS70043", "AADSTS700082"].includes(aad);
-  const wrongAccount = aad === "AADSTS50020";
+function repairEvidence(text) {
+  if (/PersistenceDecryptionError|CryptUnprotectData/i.test(text)) return CACHE_ERROR;
+  if (/\bAADSTS50020\b/.test(text)) return "AADSTS50020";
+  const known = text.match(/\bAADSTS(?:50058|50076|50173|70043|700082)\b/)?.[0];
+  if (known) return known;
+  if (/\baz login\b|\binteraction_required\b|\blogin required\b/i.test(text)) return SIGN_IN_REQUIRED;
+}
+
+function commandFailure(stderr, code, evidence) {
+  if (evidence === CACHE_ERROR) return cacheError();
+  const wrongAccount = evidence === "AADSTS50020";
+  const login = Boolean(evidence) && !wrongAccount;
+  const aad = evidence?.startsWith("AADSTS") ? evidence : stderr.match(/\bAADSTS\d{1,12}\b/)?.[0];
   const timedOut = !aad && /\b(?:ConnectTimeoutError|ReadTimeoutError)\b/i.test(stderr);
   const networkFailure = !aad && /\b(?:NameResolutionError|Temporary failure in name resolution|getaddrinfo failed)\b/i.test(stderr);
   const props = wrongAccount ? { code: WRONG_ACCOUNT, retryable: false } :
@@ -173,7 +180,8 @@ export function createAzureCliTokenSource({
         let killDeadline = null;
         let proc = null;
         let exited = false;
-        let terminalFailure;
+        let terminalEvidence;
+        let diagnosticTail = "";
         let cache;
         const destroyPipes = () => {
           proc?.stdout?.destroy?.();
@@ -248,15 +256,15 @@ export function createAzureCliTokenSource({
             }
             stdout += chunk;
           });
-          const retainRepair = text => {
-            if (terminalFailure) return;
-            const failure = commandFailure(text, proc.exitCode);
-            if (failure.retryable === false) terminalFailure = failure;
-          };
           proc.stderr.on("data", chunk => {
-            const combined = stderr + chunk;
-            if (combined.length > 65_536) retainRepair(combined.slice(0, combined.length - 65_536 + 128));
-            stderr = combined.slice(-65_536);
+            // A chunk ending in digits is not necessarily the end of a code.
+            // Preserve both word boundaries across chunks until actual close.
+            const text = diagnosticTail + chunk;
+            terminalEvidence ??= repairEvidence(text + "_");
+            diagnosticTail = text.length > 128
+              ? (/\w/.test(text.at(-129)) ? "_" : " ") + text.slice(-128)
+              : text;
+            stderr = (stderr + chunk).slice(-65_536);
           });
           proc.on("error", error => { launchError = error; });
           proc.once("exit", () => {
@@ -270,9 +278,11 @@ export function createAzureCliTokenSource({
           });
           proc.once("close", code => {
             log(`authorization process exited pid=${proc.pid ?? "unknown"} code=${code ?? "signal"}`);
-            if (timedOut || code !== 0) retainRepair(stderr);
-            if (terminalFailure && (timedOut || code !== 0) && !cancelled && !closed && !overflow && !launchError) {
-              finish(terminalFailure);
+            terminalEvidence ??= repairEvidence(diagnosticTail);
+            if (cancelled || closed) {
+              finish(safeError("Azure authorization was cancelled; its process has stopped"));
+            } else if (terminalEvidence && (timedOut || code !== 0) && !overflow && proc.pid != null) {
+              finish(commandFailure(stderr, code, terminalEvidence));
             } else if (timedOut) {
               finish(safeError(`Azure authorization exceeded ${timeoutMs}ms; its process has stopped`, {
                 code: "AGENT_RELAY_AUTH_TIMEOUT",
@@ -280,8 +290,6 @@ export function createAzureCliTokenSource({
                 retryOnDemand: true,
                 recoveryKind: "authorization-timeout",
               }));
-            } else if (cancelled || closed) {
-              finish(safeError("Azure authorization was cancelled; its process has stopped"));
             } else if (overflow) {
               log(`authorization output limit exceeded retained_chars=${stdout.length}`, { level: "warning" });
               finish(safeError("Azure authorization returned more output than allowed"));
@@ -319,7 +327,6 @@ export function createAzureCliTokenSource({
           deadline = setTimeout(() => {
             // Preserve definitive repair evidence even if process or pipe
             // shutdown stalls. Still wait for close before releasing ownership.
-            retainRepair(stderr);
             timedOut = true;
             log(`authorization process timed out pid=${proc.pid ?? "unknown"}`, { level: "warning" });
             stop();
