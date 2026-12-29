@@ -314,9 +314,11 @@ the local mesh (that would split your machines onto separate stores without tell
   With an optional native driver, unrecognized errors are conservatively reported
   as uncertain rather than treated as proof the message was not sent.
   PostgreSQL uses the same code (`57014`) for cancellation and statement timeout.
-  Only a confirmed `statement timeout` diagnostic enables explicit recovery for
-  that code. Localized or ambiguous messages remain unclassified: check delivery
-  before resending. This does not change ordinary startup's bounded retry policy.
+  For that code the plugin looks for the English phrase `statement timeout`
+  (case-insensitive) to identify a timeout for recovery and send reporting.
+  This can miss translated messages or misinterpret nonstandard wording.
+  Check delivery before resending if in doubt. Ordinary startup's bounded retry
+  policy is unchanged.
 
 A session-owned, advisory-lock-guarded sweep prunes old messages (> 24 h) and long-gone peers (> 7 d), so
 no always-on cleanup job is needed.
