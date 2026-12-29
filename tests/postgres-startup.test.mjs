@@ -197,7 +197,55 @@ test("checked-out connection loss is contained and retryable during migration an
   }
 });
 
+test("a socket error before checkout resumes cannot escape or start a query", async () => {
+  const client = new EventEmitter();
+  let discarded = false;
+  client.release = discard => { discarded = discard; };
+  client.query = () => assert.fail("query submitted to failed client");
+  class Pool extends EventEmitter {
+    async connect() {
+      this.emit("connect", client);
+      this.emit("acquire", client);
+      client.emit("error", new Error("Connection terminated unexpectedly"));
+      return client;
+    }
+    async end() { client.emit("end"); }
+  }
+  const transport = createPostgresTransport({
+    host: "test.invalid", user: "test", database: "test", recovery: true,
+    loadPg: async () => ({ default: { Pool } }),
+  });
+  try {
+    await assert.rejects(transport.init({
+      self: { id: "fixture", name: "fixture" }, credentials: { get: async () => "fixture" },
+    }), { retryOnDemand: true, recoveryKind: "network" });
+    assert.equal(discarded, true);
+    assert.equal(client.listenerCount("error"), 0);
+  } finally { await transport.stop(); }
+});
+
+test("temporary server failures permit explicit recovery but cancellation and access denial do not", async () => {
+  for (const [code, message, kind] of [
+    ["08006", "connection failure", "network"],
+    ["55P03", "lock unavailable", "service-busy"],
+    ["40P01", "deadlock", "service-busy"],
+    ["57014", "canceling statement due to statement timeout", "query-timeout"],
+    ["57014", "canceling statement due to user request", undefined],
+    ["42501", "access denied", undefined],
+  ]) {
+    const f = recoveryFixture({ checkoutError: Object.assign(new Error(message), { code }) });
+    try {
+      await assert.rejects(f.init(), error => {
+        assert.equal(error.retryOnDemand, kind ? true : undefined);
+        assert.equal(error.recoveryKind, kind);
+        return true;
+      });
+    } finally { await f.transport.stop(); }
+  }
+});
+
 test("send failures before and after submission are distinguishable and never replayed", async () => {
+  const { DatabaseError } = (await import("pg")).default;
   let lookups = 0;
   let inserts = 0;
   class Pool {
@@ -211,7 +259,9 @@ test("send failures before and after submission are distinguishable and never re
         async query(sql) {
           if (sql.includes("INSERT INTO messages")) {
             inserts++;
-            if (inserts === 2) throw Object.assign(new Error("not permitted"), { severity: "ERROR", code: "42501" });
+            if (inserts >= 2) throw Object.assign(new DatabaseError("rejected", 0, "error"), {
+              severity: "FEHLER", code: inserts === 2 ? "42501" : "40001",
+            });
             throw new Error("connection lost");
           }
           return { rows: [{ key: "schema_version", value: "2" }] };
@@ -222,7 +272,7 @@ test("send failures before and after submission are distinguishable and never re
     async end() {}
   }
   const transport = createPostgresTransport({
-    host: "test.invalid", database: "test", user: "test", loadPg: async () => ({ default: { Pool } }),
+    host: "test.invalid", database: "test", user: "test", loadPg: async () => ({ default: { Pool, DatabaseError } }),
   });
   try {
     await transport.init({ self: { id: "s", name: "s" }, credentials: { get: async () => "fixture" } });
@@ -235,6 +285,9 @@ test("send failures before and after submission are distinguishable and never re
     assert.equal(rejected.accepted, false);
     assert.match(rejected.error, /42501/);
     assert.equal(inserts, 2);
+    const aborted = await transport.send({ ...message, id: "aborted" });
+    assert.equal(aborted.accepted, false);
+    assert.match(aborted.error, /40001/);
   } finally { await transport.stop(); }
 });
 

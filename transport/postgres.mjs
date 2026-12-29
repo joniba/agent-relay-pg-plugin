@@ -21,8 +21,12 @@ function startupFailure(error) {
   let recoveryKind;
   if (!error.code && connectionFailures.has(error.message)) {
     recoveryKind = error.message === "Connection terminated unexpectedly" ? "network" : "connection-timeout";
-  } else if (["57P01", "57P02", "57P03", "53300"].includes(error.code)) {
+  } else if (["08000", "08001", "08003", "08006"].includes(error.code)) {
+    recoveryKind = "network";
+  } else if (["57P01", "57P02", "57P03", "53300", "55P03", "40P01", "40001"].includes(error.code)) {
     recoveryKind = "service-busy";
+  } else if (error.code === "57014" && /statement timeout/i.test(error.message)) {
+    recoveryKind = "query-timeout";
   } else {
     return error;
   }
@@ -31,15 +35,20 @@ function startupFailure(error) {
   });
 }
 
-// pg-pool removes its idle error listener on checkout. A socket failure can
-// both reject a query and emit "error" before the caller gets to release it.
+// The pool emits connect before removing its idle listener, but a client can
+// emit an error before the checkout promise resumes. Keep only the first fault.
+const clientFailures = new WeakMap();
+function rememberFailure(error) {
+  if (!clientFailures.has(this)) clientFailures.set(this, error);
+}
+
 function checkedOutClient(raw, timeoutMs, abort) {
-  let failure;
-  const failed = error => { failure ??= error; };
-  raw.on?.("error", failed);
+  const temporary = !raw.listeners?.("error").includes(rememberFailure);
+  if (temporary) raw.on?.("error", rememberFailure);
   return {
     raw,
     async query(text, values) {
+      const failure = clientFailures.get(raw);
       if (failure) throw failure;
       if (!timeoutMs) return raw.query(text, values);
       try {
@@ -47,18 +56,19 @@ function checkedOutClient(raw, timeoutMs, abort) {
       } catch (error) {
         if (error?.message === "Query read timeout") {
           // A read timeout alone does not cancel the statement on the server.
-          failure = Object.assign(new Error("Database recovery query timed out."), {
+          const timeout = Object.assign(new Error("Database recovery query timed out."), {
             retryOnDemand: true, recoveryKind: "query-timeout",
           });
+          clientFailures.set(raw, timeout);
           abort(raw);
-          throw failure;
+          throw timeout;
         }
         throw error;
       }
     },
     release(discard) {
-      raw.off?.("error", failed);
-      raw.release(discard || Boolean(failure) || undefined);
+      if (temporary) raw.off?.("error", rememberFailure);
+      raw.release(discard || clientFailures.has(raw) || undefined);
     },
   };
 }
@@ -699,7 +709,11 @@ export function createPostgresTransport({
             connectionTimeoutMillis,
           });
           pool.on("error", (err) => log(`pg pool error: ${databaseFailureReason(err)}`));
-          pool.on("connect", (client) => activeClients.add(client));
+          pool.on("connect", (client) => {
+            activeClients.add(client);
+            client.on("error", rememberFailure);
+            client.once("end", () => client.off("error", rememberFailure));
+          });
           pool.on("remove", (client) => activeClients.delete(client));
           const connectionStarted = Date.now();
           migrating = true;
@@ -908,7 +922,8 @@ export function createPostgresTransport({
       } catch (error) {
         failed = true;
         // Explicit server rejections of the statement, not a lost acknowledgement.
-        if (error?.severity === "ERROR" && /^(22|23|42)[0-9A-Z]{3}$/.test(error.code)) {
+        if (pg.DatabaseError && error instanceof pg.DatabaseError &&
+            /^(?:(?:22|23|42)[0-9A-Z]{3}|40001|40P01|25006)$/.test(error.code)) {
           return { accepted: false, error: `Database rejected the message (${databaseFailureReason(error)})` };
         }
         throw error;
