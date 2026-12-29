@@ -198,6 +198,27 @@ test("checked-out connection loss is contained and retryable during migration an
   }
 });
 
+test("failed or stalled startup pool teardown prevents another connection generation", async () => {
+  for (const stalled of [false, true]) {
+    let count = 0;
+    class Pool {
+      on() {}
+      async connect() { count++; throw Object.assign(new Error("lookup failed"), { code: "ENOTFOUND" }); }
+      async end() {
+        if (stalled) await new Promise(() => {});
+        throw new Error("failed to close pool");
+      }
+    }
+    const t = createPostgresTransport({ host: "test.invalid", user: "test", database: "test",
+      stopTimeoutMs: 10, sleep: async () => {}, loadPg: async () => ({ default: { Pool } }) });
+    await assert.rejects(t.init({ self: { id: "s", name: "s" }, credentials: { get: async () => "fixture" } }),
+      { code: "ENOTFOUND" });
+    assert.equal(count, 1);
+    assert.equal(await t.stop(), false);
+    assert.equal(await t.stop(), false);
+  }
+});
+
 test("a socket error before checkout resumes cannot escape or start a query", async () => {
   const client = new EventEmitter();
   let discarded = false;

@@ -173,7 +173,7 @@ export function createAzureCliTokenSource({
         let killDeadline = null;
         let proc = null;
         let exited = false;
-        let failedBeforeDeadline = false;
+        let terminalFailure;
         let cache;
         const destroyPipes = () => {
           proc?.stdout?.destroy?.();
@@ -252,9 +252,8 @@ export function createAzureCliTokenSource({
             stderr = (stderr + chunk).slice(-65_536);
           });
           proc.on("error", error => { launchError = error; });
-          proc.once("exit", code => {
+          proc.once("exit", () => {
             exited = true;
-            failedBeforeDeadline = !timedOut && Number.isInteger(code) && code !== 0;
             clearTimeout(killDeadline);
             if (timedOut || cancelled || closed || overflow) {
               // Destroy local pipe ends once the owned process has exited so a
@@ -264,9 +263,8 @@ export function createAzureCliTokenSource({
           });
           proc.once("close", code => {
             log(`authorization process exited pid=${proc.pid ?? "unknown"} code=${code ?? "signal"}`);
-            const failure = failedBeforeDeadline ? commandFailure(stderr, code) : null;
-            if (timedOut && failure?.retryable === false) {
-              finish(failure);
+            if (terminalFailure) {
+              finish(terminalFailure);
             } else if (timedOut) {
               finish(safeError(`Azure authorization exceeded ${timeoutMs}ms; its process has stopped`, {
                 code: "AGENT_RELAY_AUTH_TIMEOUT",
@@ -282,7 +280,7 @@ export function createAzureCliTokenSource({
             } else if (launchError) {
               finish(safeError(`Azure authorization program could not start (${launchError.code ?? launchError.name})`, { localFailure: true }));
             } else if (code !== 0) {
-              finish(failure ?? commandFailure(stderr, code));
+              finish(commandFailure(stderr, code));
             } else {
               let result;
               try {
@@ -311,11 +309,17 @@ export function createAzureCliTokenSource({
             }
           });
           deadline = setTimeout(() => {
+            // Preserve definitive repair evidence even if process or pipe
+            // shutdown stalls. Still wait for close before releasing ownership.
+            const failure = commandFailure(stderr, proc.exitCode);
+            if (failure.retryable === false) terminalFailure = failure;
             timedOut = true;
             log(`authorization process timed out pid=${proc.pid ?? "unknown"}`, { level: "warning" });
             stop();
           }, timeoutMs);
           proc.cancelAuthorization = () => {
+            if (timedOut || cancelled) return;
+            clearTimeout(deadline);
             cancelled = true;
             stop();
           };

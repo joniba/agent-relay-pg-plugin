@@ -72,6 +72,27 @@ test("a failed exit before delayed pipe closure preserves terminal sign-in guida
   assert.deepEqual(h.kills, []);
 });
 
+test("terminal sign-in evidence survives a stalled helper without early ownership release", async () => {
+  const h = harness({ timeoutMs: 15 });
+  const pending = h.source.getToken("https://example.invalid/.default");
+  h.child.stderr.emit("data", "AADSTS50020");
+  await h.killed;
+  await assert.rejects(h.source.getToken("https://example.invalid/.default"), /already running/);
+  h.child.emit("close", null);
+  await assert.rejects(pending, error => !error.retryOnDemand && /repair/.test(error.message));
+});
+
+test("cancellation wins even when the program exits after the original deadline", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const h = harness({ timeoutMs: 15 });
+  const pending = h.source.getToken("https://example.invalid/.default");
+  const closing = h.source.close();
+  t.mock.timers.tick(30);
+  h.child.emit("close", null);
+  await assert.rejects(pending, error => !error.retryOnDemand && /cancelled/.test(error.message));
+  await closing;
+});
+
 test("CLI request deadlines are distinct from generic network failures", async () => {
   const h = harness();
   const pending = h.source.getToken("https://example.invalid/.default");
