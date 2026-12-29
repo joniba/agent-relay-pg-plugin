@@ -120,12 +120,15 @@ export function resolveAzureCli(env = process.env, platform = process.platform) 
   throw safeError("Azure authorization: Azure CLI was not found in this session's PATH", { retryable: false, localFailure: true });
 }
 
-function repairEvidence(text) {
-  if (/PersistenceDecryptionError|CryptUnprotectData/i.test(text)) return CACHE_ERROR;
-  if (/\bAADSTS50020\b/.test(text)) return "AADSTS50020";
+function repairEvidence(text, previous) {
+  // Apply the same precedence over the entire stream, not just one chunk.
+  // Private cache faults must never become a shared sign-in repair latch.
+  if (previous === CACHE_ERROR || /PersistenceDecryptionError|CryptUnprotectData/i.test(text)) return CACHE_ERROR;
+  if (previous === "AADSTS50020" || /\bAADSTS50020\b/.test(text)) return "AADSTS50020";
+  if (previous && previous !== SIGN_IN_REQUIRED) return previous;
   const known = text.match(/\bAADSTS(?:50058|50076|50173|70043|700082)\b/)?.[0];
   if (known) return known;
-  if (/\baz login\b|\binteraction_required\b|\blogin required\b/i.test(text)) return SIGN_IN_REQUIRED;
+  if (previous || /\baz login\b|\binteraction_required\b|\blogin required\b/i.test(text)) return SIGN_IN_REQUIRED;
 }
 
 function commandFailure(stderr, code, evidence) {
@@ -133,8 +136,9 @@ function commandFailure(stderr, code, evidence) {
   const wrongAccount = evidence === "AADSTS50020";
   const login = Boolean(evidence) && !wrongAccount;
   const aad = evidence?.startsWith("AADSTS") ? evidence : stderr.match(/\bAADSTS\d{1,12}\b/)?.[0];
-  const timedOut = !aad && /\b(?:ConnectTimeoutError|ReadTimeoutError)\b/i.test(stderr);
-  const networkFailure = !aad && /\b(?:NameResolutionError|Temporary failure in name resolution|getaddrinfo failed)\b/i.test(stderr);
+  const hasDiagnosticCode = Boolean(aad) || /\bAADSTS\d+\b/.test(stderr);
+  const timedOut = !hasDiagnosticCode && /\b(?:ConnectTimeoutError|ReadTimeoutError)\b/i.test(stderr);
+  const networkFailure = !hasDiagnosticCode && /\b(?:NameResolutionError|Temporary failure in name resolution|getaddrinfo failed)\b/i.test(stderr);
   const props = wrongAccount ? { code: WRONG_ACCOUNT, retryable: false } :
     login ? { code: SIGN_IN_REQUIRED, retryable: false } :
     timedOut ? { retryOnDemand: true, recoveryKind: "authorization-timeout" } :
@@ -260,7 +264,7 @@ export function createAzureCliTokenSource({
             // A chunk ending in digits is not necessarily the end of a code.
             // Preserve both word boundaries across chunks until actual close.
             const text = diagnosticTail + chunk;
-            terminalEvidence ??= repairEvidence(text + "_");
+            terminalEvidence = repairEvidence(text + "_", terminalEvidence);
             diagnosticTail = text.length > 128
               ? (/\w/.test(text.at(-129)) ? "_" : " ") + text.slice(-128)
               : text;
@@ -278,7 +282,7 @@ export function createAzureCliTokenSource({
           });
           proc.once("close", code => {
             log(`authorization process exited pid=${proc.pid ?? "unknown"} code=${code ?? "signal"}`);
-            terminalEvidence ??= repairEvidence(diagnosticTail);
+            terminalEvidence = repairEvidence(diagnosticTail, terminalEvidence);
             if (cancelled || closed) {
               finish(safeError("Azure authorization was cancelled; its process has stopped"));
             } else if (terminalEvidence && (timedOut || code !== 0) && !overflow && proc.pid != null) {

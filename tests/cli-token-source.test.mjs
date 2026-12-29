@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createAzureCliTokenSource, resolveAzureCli } from "../credentials/azure/cli-token-source.mjs";
+import { createAzureCliTokenSource, resolveAzureCli, WRONG_ACCOUNT } from "../credentials/azure/cli-token-source.mjs";
 import { CACHE_FILE } from "../credentials/azure/windows-cache.mjs";
 import { CACHE_ERROR, isManagedAzureProfile, MANAGED_PROFILE, managedAzureProfileRoot, markManagedAzureProfile } from "../credentials/azure/profile.mjs";
 
@@ -92,6 +92,32 @@ test("repair evidence survives stderr rollover and a deadline between diagnostic
     h.child.emit("close", null);
     await assert.rejects(pending, error => !error.retryOnDemand && /repair/.test(error.message));
   }
+});
+
+test("repair priority is independent of chunk boundaries, rollover and final close", async () => {
+  for (const [last, expected] of [["AADSTS50020", WRONG_ACCOUNT], ["PersistenceDecryptionError", CACHE_ERROR]]) {
+    const prefix = `az login required AADSTS50076 ${"x".repeat(66_000)} `;
+    const outputs = [];
+    for (const chunks of [[prefix + last], [prefix, last], [prefix, last.slice(0, 5), last.slice(5)]]) {
+      const h = harness();
+      const pending = h.source.getToken("https://example.invalid/.default");
+      for (const chunk of chunks) h.child.stderr.emit("data", chunk);
+      h.child.emit("close", 1);
+      await assert.rejects(pending, error => {
+        outputs.push(error.message);
+        return error.code === expected && error.retryable === false && !error.retryOnDemand;
+      });
+    }
+    assert.equal(new Set(outputs).size, 1);
+  }
+});
+
+test("an unknown long authorization code is not mistaken for a network deadline", async () => {
+  const h = harness();
+  const pending = h.source.getToken("https://example.invalid/.default");
+  h.child.stderr.emit("data", "AADSTS1234567890123 ReadTimeoutError");
+  h.child.emit("close", 1);
+  await assert.rejects(pending, error => !error.retryOnDemand && !error.message.includes("1234567890123"));
 });
 
 test("partial diagnostic codes cannot become terminal at an artificial boundary", async () => {
