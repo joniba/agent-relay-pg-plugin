@@ -1,8 +1,12 @@
 import { spawn } from "node:child_process";
 import { accessSync, constants, readFileSync, statSync } from "node:fs";
 import { posix, win32 } from "node:path";
+import { assertNotEmptyWindowsCache, stageWindowsCache } from "./windows-cache.mjs";
+import { CACHE_ERROR, cacheError, isManagedAzureProfile, MANAGED_PROFILE, managedAzureProfileRoot, REPAIR_COMMAND } from "./profile.mjs";
 
 export const AUTHORIZATION_TIMEOUT_MS = 180_000;
+export const SIGN_IN_REQUIRED = "AGENT_RELAY_AUTH_SIGN_IN";
+export const WRONG_ACCOUNT = "AGENT_RELAY_AUTH_WRONG_ACCOUNT";
 
 const SAFE_ERROR = Symbol("safeAuthorizationError");
 
@@ -14,11 +18,11 @@ function safeError(message, props) {
 }
 
 function sanitizeSyncError(error) {
-  if (error && error[SAFE_ERROR]) return error;
+  if (error && (error[SAFE_ERROR] || error.code === CACHE_ERROR)) return error;
   const code = typeof error?.code === "string" && /^[A-Z0-9_]+$/.test(error.code)
     ? error.code
     : (error?.name || "Error");
-  return safeError(`Azure authorization program could not be prepared (${code})`);
+  return safeError(`Azure authorization program could not be prepared (${code})`, { localFailure: true });
 }
 
 function findEnvKey(env, name, caseInsensitive) {
@@ -60,7 +64,7 @@ function authorizationEnvironment(env, log, platform = process.platform) {
   if (/^[\da-f]{2}-[\da-f]{32}-[\da-f]{16}-[\da-f]{2}$/i.test(marker ?? "")) {
     const canonical = getEnvValue(childEnv, "SESSION_ID", caseInsensitive);
     if (!/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(canonical ?? "")) {
-      throw safeError("Azure authorization: session attribution cannot be normalized", { retryable: false });
+      throw safeError("Azure authorization: session attribution cannot be normalized", { retryable: false, localFailure: true });
     }
     setEnvValue(childEnv, "COPILOT_AGENT_SESSION_ID", canonical, caseInsensitive);
     log("authorization: normalized session attribution");
@@ -108,21 +112,26 @@ export function resolveAzureCli(env = process.env, platform = process.platform) 
         throw sanitizeSyncError(error);
       }
       if (!isUsableExecutable(python, platform) || !wrapper.includes('python.exe" -IBm azure.cli')) {
-        throw safeError("Azure authorization: the installed az.cmd wrapper is unsupported", { retryable: false });
+        throw safeError("Azure authorization: the installed az.cmd wrapper is unsupported", { retryable: false, localFailure: true });
       }
       return { command: python, prefix: ["-IBm", "azure.cli"], installer: true };
     }
   }
-  throw safeError("Azure authorization: Azure CLI was not found in this session's PATH", { retryable: false });
+  throw safeError("Azure authorization: Azure CLI was not found in this session's PATH", { retryable: false, localFailure: true });
 }
 
 function commandFailure(stderr, code) {
   const aad = stderr.match(/\bAADSTS\d+\b/)?.[0];
-  const login = /\baz login\b|interaction_required|login required/i.test(stderr);
-  const props = aad === "AADSTS50020" || login ? { retryable: false } : undefined;
+  if (/PersistenceDecryptionError|CryptUnprotectData/i.test(stderr)) return cacheError();
+  const login = /\baz login\b|interaction_required|login required/i.test(stderr) ||
+    ["AADSTS50058", "AADSTS50076", "AADSTS50173", "AADSTS70043", "AADSTS700082"].includes(aad);
+  const wrongAccount = aad === "AADSTS50020";
+  const props = wrongAccount ? { code: WRONG_ACCOUNT, retryable: false } :
+    login ? { code: SIGN_IN_REQUIRED, retryable: false } : undefined;
   return safeError(
     `Azure authorization failed (exit ${code ?? "unknown"}${aad ? `, ${aad}` : ""}` +
-    `${login ? ", run 'az login' to authenticate" : ""})`,
+    `${wrongAccount ? ", wrong Azure account or tenant" : login ? ", 'az login' required" : ""})` +
+    `${login || wrongAccount ? `. In a terminal run: ${REPAIR_COMMAND}` : ""}`,
     props,
   );
 }
@@ -134,6 +143,9 @@ export function createAzureCliTokenSource({
   log = () => {},
   launcher = resolveAzureCli,
   spawnProcess = spawn,
+  platform = process.platform,
+  managed = isManagedAzureProfile(getEnvValue(env, "AZURE_CONFIG_DIR", platform === "win32"),
+    getEnvValue(env, MANAGED_PROFILE, platform === "win32"), platform, managedAzureProfileRoot(env)),
 } = {}) {
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
     throw new Error("Azure authorization requires a positive timeout");
@@ -157,6 +169,7 @@ export function createAzureCliTokenSource({
         let killDeadline = null;
         let proc = null;
         let exited = false;
+        let cache;
         const destroyPipes = () => {
           proc?.stdout?.destroy?.();
           proc?.stderr?.destroy?.();
@@ -174,13 +187,28 @@ export function createAzureCliTokenSource({
           clearTimeout(deadline);
           clearTimeout(killDeadline);
           child = null;
+          if (cache) {
+            try { cache.close(); }
+            catch { log("authorization: could not remove the encrypted temporary CLI profile", { level: "warning" }); }
+            cache = null;
+          }
           if (error) rejectRequest(error);
           else resolveRequest(result);
         };
         try {
-          const childEnv = authorizationEnvironment(env, log);
+          const childEnv = authorizationEnvironment(env, log, platform);
           const launch = launcher(childEnv);
-          if (launch.installer) setEnvValue(childEnv, "AZ_INSTALLER", "MSI", process.platform === "win32");
+          if (launch.installer) setEnvValue(childEnv, "AZ_INSTALLER", "MSI", platform === "win32");
+          const profile = getEnvValue(childEnv, "AZURE_CONFIG_DIR", platform === "win32");
+          if (platform === "win32" && profile) {
+            if (managed) {
+              cache = stageWindowsCache(profile);
+              setEnvValue(childEnv, "AZURE_CONFIG_DIR", cache.dir, true);
+              setEnvValue(childEnv, "AZURE_CORE_ENCRYPT_TOKEN_CACHE", "true", true);
+            } else {
+              assertNotEmptyWindowsCache(profile);
+            }
+          }
           const args = [
             ...launch.prefix, "account", "get-access-token", "--output", "json",
             "--resource", scope.replace(/\/\.default$/, ""),
@@ -241,7 +269,7 @@ export function createAzureCliTokenSource({
               log(`authorization output limit exceeded retained_chars=${stdout.length}`, { level: "warning" });
               finish(safeError("Azure authorization returned more output than allowed"));
             } else if (launchError) {
-              finish(safeError(`Azure authorization program could not start (${launchError.code ?? launchError.name})`));
+              finish(safeError(`Azure authorization program could not start (${launchError.code ?? launchError.name})`, { localFailure: true }));
             } else if (code !== 0) {
               finish(commandFailure(stderr, code));
             } else {
@@ -257,6 +285,16 @@ export function createAzureCliTokenSource({
                   !Number.isFinite(expiresOnTimestamp) || expiresOnTimestamp <= Date.now()) {
                 finish(safeError("Azure authorization returned no valid token and expiry"));
                 return;
+              }
+              try {
+                cache?.commit();
+              } catch (error) {
+                if (error.code === CACHE_ERROR) {
+                  finish(error);
+                  return;
+                }
+                // The token is usable, and a failed atomic replace leaves the prior cache intact.
+                log("authorization: could not save the refreshed encrypted Azure CLI cache", { level: "warning" });
               }
               finish(null, { token: result.accessToken, expiresOnTimestamp });
             }

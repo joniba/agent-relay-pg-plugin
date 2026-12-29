@@ -10,6 +10,7 @@ const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function databaseFailureReason(error) {
   const code = error?.code;
+  if (error?.authorizationDeferred === true) return "authorization deferred";
   if (["ENOTFOUND", "ECONNREFUSED", "ECONNRESET", "ETIMEDOUT"].includes(code)) {
     return code;
   }
@@ -135,6 +136,7 @@ export function createPostgresTransport({
   maxLifetimeSeconds = 2400 + Math.floor(Math.random() * 600),
   sleep = defaultSleep,
   ssl = { rejectUnauthorized: true },
+  driverOptions = {},
   pollIntervalMs = 3000,
   heartbeatIntervalMs = 9000,
   staleMs = 45000,
@@ -154,6 +156,7 @@ export function createPostgresTransport({
   if (!database) throw new Error("postgres transport requires a database");
 
   const POOL_MAX = 4;
+  const pooledRetryLimitMs = 20_000;
   const prefetchTtlMs = Math.min(Math.max(connectionTimeoutMillis, 15_000), 60_000);
   const staleSecs = staleMs / 1000;
   const leaseSecs = leaseMs / 1000;
@@ -166,8 +169,9 @@ export function createPostgresTransport({
   let pg;
   /** @type {AgentIdentity} */
   let self;
-  /** @type {ReturnType<typeof setInterval> | null} */
+  /** @type {ReturnType<typeof setTimeout> | null} */
   let timer = null;
+  let releaseCheck = null;
   /** @type {ReturnType<typeof setTimeout> | null} */
   let sweepTimer = null;
   let draining = false;
@@ -181,6 +185,7 @@ export function createPostgresTransport({
   let prefetchedPasswords = [];
   let reservedIdle = 0;
   let failedPolls = 0;
+  let authorizationDeferred = false;
   let onRegistered;
   const activeClients = new Set();
   let migrateClient = null;
@@ -296,7 +301,12 @@ export function createPostgresTransport({
     }
   }
 
-  const pollDelayMs = () => Math.min(60_000, pollIntervalMs * 2 ** Math.min(failedPolls, 5));
+  const pollDelayMs = () => {
+    // Give a returning pooled connection a chance before its 30s idle timeout.
+    // This does not shorten the credential provider's launch cooldown.
+    const limit = authorizationDeferred && pool?.totalCount > 0 ? pooledRetryLimitMs : 60_000;
+    return Math.min(limit, pollIntervalMs * 2 ** Math.min(failedPolls, 5));
+  };
 
   function prunePrefetchedPasswords(now = Date.now()) {
     while (prefetchedPasswords.length > 0 && now > prefetchedPasswords[0].expiresAt) {
@@ -577,6 +587,7 @@ export function createPostgresTransport({
       // (SchemaTooNewError) can't heal, so it is NOT retried. On terminal
       // failure the error propagates so the entry marks the relay inactive.
       const attempts = Math.max(1, connectMaxAttempts);
+      let startupDeferred = false;
       for (let attempt = 1; attempt <= attempts; attempt++) {
         if (stopped) throw new Error("postgres transport stopped during initialization");
         try {
@@ -597,6 +608,7 @@ export function createPostgresTransport({
                 }
               : undefined;
           pool = new pg.Pool({
+            ...driverOptions,
             host,
             user,
             database,
@@ -644,7 +656,13 @@ export function createPostgresTransport({
           const deterministic = err instanceof SchemaTooNewError ||
             err?.retryable === false || stopped;
           const isFinal = attempt === attempts;
-          if (deterministic || isFinal) {
+          if (err?.authorizationDeferred === true) {
+            // Core reports the final failure to the user. Waiting for another
+            // session is not a failed database connection.
+            if (!startupDeferred) log("postgres: startup authorization deferred", { level: "debug" });
+            startupDeferred = true;
+            if (deterministic || isFinal) throw err;
+          } else if (deterministic || isFinal) {
             if (isFinal && !deterministic && attempts > 1) {
               log(
                 `postgres: connect failed after ${attempts} attempts — giving up (${databaseFailureReason(err)})`,
@@ -652,11 +670,13 @@ export function createPostgresTransport({
               );
             }
             throw err;
+          } else {
+            startupDeferred = false;
+            log(
+              `postgres: connect failed (attempt ${attempt}/${attempts}) — retrying (${databaseFailureReason(err)})`,
+              { level: "warning" },
+            );
           }
-          log(
-            `postgres: connect failed (attempt ${attempt}/${attempts}) — retrying (${databaseFailureReason(err)})`,
-            { level: "warning" },
-          );
           const backoff = connectBackoffsMs[attempt - 1] ?? 0;
           if (backoff > 0) await sleep(backoff);
         }
@@ -807,13 +827,18 @@ export function createPostgresTransport({
     },
 
     startReceiving(onMessage) {
+      if (stopped || timer) return;
+      let waitingForIdle = false;
       const schedule = () => {
         if (stopped) return;
-        timer = setTimeout(() => void drain(), pollDelayMs());
+        const delay = pollDelayMs();
+        waitingForIdle = authorizationDeferred && delay > pooledRetryLimitMs;
+        timer = setTimeout(() => void drain(), delay);
         timer.unref?.();
       };
       const drain = () => {
         if (draining || stopped) return;
+        waitingForIdle = false;
         draining = true;
         drainPromise = (async () => {
           try {
@@ -824,13 +849,14 @@ export function createPostgresTransport({
           // have been reassigned), re-register to re-acquire an alias.
           const now = Date.now();
           if (now - lastHeartbeat >= heartbeatIntervalMs) {
-            lastHeartbeat = now;
             const hb = await poolQuery(
               `UPDATE agents SET last_heartbeat = now()
                WHERE id = $1 AND online AND last_heartbeat >= now() - make_interval(secs => $2)`,
               [self.id, staleSecs],
             );
             if (hb.rowCount === 0 && !stopped && !deregistered) await register(self);
+            // A deferred attempt must not suppress the heartbeat on early recovery.
+            lastHeartbeat = now;
           }
           if (stopped) return;
 
@@ -885,11 +911,15 @@ export function createPostgresTransport({
           }
           if (failedPolls) log(`postgres poll recovered after ${failedPolls} failed attempt(s)`);
           failedPolls = 0;
+          authorizationDeferred = false;
         } catch (error) {
           if (stopped) return;
           failedPolls++;
+          const wasDeferred = authorizationDeferred;
+          authorizationDeferred = error?.authorizationDeferred === true;
+          if (authorizationDeferred && wasDeferred) return;
           log(`postgres poll failed attempt=${failedPolls} next_retry_ms=${pollDelayMs()} reason=${databaseFailureReason(error)}`, {
-            level: "warning",
+            level: authorizationDeferred ? "debug" : "warning",
           });
         } finally {
           draining = false;
@@ -899,6 +929,18 @@ export function createPostgresTransport({
         })();
       };
 
+      pool.on("release", error => {
+        if (error || stopped || !waitingForIdle || releaseCheck) return;
+        // pg emits release before it discards, reassigns or idles the client.
+        // Let queued work take priority, then consume only the pending retry.
+        const pending = timer;
+        releaseCheck = setImmediate(() => {
+          releaseCheck = null;
+          if (stopped || !waitingForIdle || timer !== pending || !hasAvailableIdleClient()) return;
+          clearTimeout(timer);
+          drain();
+        });
+      });
       schedule();
       scheduleSweep();
     },
@@ -910,6 +952,10 @@ export function createPostgresTransport({
       stopping = (async () => {
         stopped = true;
         prefetchedPasswords.length = 0;
+        if (releaseCheck) {
+          clearImmediate(releaseCheck);
+          releaseCheck = null;
+        }
         if (timer) {
           clearTimeout(timer);
           timer = null;

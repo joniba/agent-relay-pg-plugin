@@ -12,34 +12,63 @@ agent-relay core is **local-only** by default (sessions on one machine). Install
 
 ## Install
 
-This plugin has **no installer of its own** — [agent-relay core](https://github.com/joniba/agent-relay)
-installs any plugin from its GitHub repo. Two steps:
+For a new machine, run the guided installer in a terminal:
 
 ```bash
-# 1. install agent-relay core (local-only; skip if you already have it)
-npx --yes github:joniba/agent-relay
-
-# 2. add THIS plugin (clones it, installs its deps, drops it into the extension's plugins/ folder)
-npx --yes github:joniba/agent-relay --add-plugin github:joniba/agent-relay-pg-plugin
+npx --yes github:joniba/agent-relay-pg-plugin#main install
 ```
 
-`--add-plugin` git-clones this repo, runs `npm install --omit=dev` for its `pg` dependency, and
-copies the runtime files into
-`<COPILOT_HOME>/extensions/agent-relay/plugins/agent-relay-pg/`. It does **not** launch Copilot, and
-it does **not** configure the connection — you do that once (below).
+Provide the database hostname, role, and database name, followed by the Azure sign-in email and
+tenant ID. The database role can be different from the email you use to sign in (for example,
+for a guest user). The installer repeats the account and tenant before starting Azure sign-in.
+It prints a URL and one-time device code in the terminal; no Windows sign-in window is required.
+On slow machines the code may take several minutes to appear. The command reports the current
+step and elapsed time, including the separate Azure CLI token request after browser approval.
+It checks the saved account and tests the database connection before saving relay settings.
+Then it uses the core installer to install the plugin without replacing a custom status line.
 
-> **Requirements:** Node 22.5+, **Git** on PATH (core clones this repo), and a reachable Postgres
-> (Azure Database for PostgreSQL for the Entra path).
+**Requirements:** Node 22.5+ (guided Azure profiles require `node:sqlite`, available by
+default from Node 22.13 on the 22.x line), Git, Azure CLI for Azure sign-in, and an existing reachable
+PostgreSQL database. If you already use a database password, `install` reads it from the saved
+configuration and does not open Azure sign-in. For environment-only automation use the manual path.
 
-### Configure the connection (one-time)
+### Check or recover a connection
 
-The plugin reads its **own** gitignored `.env` at startup, from the installed plugin folder:
+Run these directly in a terminal; no Copilot session is required:
 
+```bash
+npx --yes github:joniba/agent-relay-pg-plugin#main doctor
+npx --yes github:joniba/agent-relay-pg-plugin#main repair
 ```
-<COPILOT_HOME>/extensions/agent-relay/plugins/agent-relay-pg/.env
-```
 
-Create that file. **Azure / Entra:**
+`doctor` never opens interactive sign-in or changes relay settings. It checks that the plugin
+is installed, obtains a token if needed, and verifies PostgreSQL with `SELECT 1`.
+If it reports a missing, expired, or unreadable login, run `repair`. It signs in to a fresh,
+dedicated Azure CLI profile, checks the saved account and tenant, and switches profiles only
+after PostgreSQL accepts the credentials. It does not delete the old profile or change your
+ordinary Azure CLI sign-in. After a successful repair, reload Agent Relay in any affected
+Copilot sessions, one at a time. Login errors never silently switch to the local SQLite relay.
+An already-running session with a known invalid managed profile does not keep starting Azure CLI
+processes while waiting for that reload. If your organization blocks device-code sign-in, contact
+its administrator; setup does not bypass that policy or change your other profiles.
+
+To run the installed `doctor` or `repair` without downloading the command again, run
+`node "<COPILOT_HOME>/extensions/agent-relay/plugins/agent-relay-pg/scripts/agent-relay-pg.mjs" doctor`
+or replace `doctor` with `repair`. Use the guided commands for the default plugin installation;
+for a custom plugin directory or entry list, use the manual configuration path below.
+
+### Manual configuration / automation
+
+The optional manual path is to install with the core installer and supply the following
+settings in `<COPILOT_HOME>/extensions/agent-relay/plugins/agent-relay-pg/.env` or the process
+environment. For Azure, the guided installer is preferred: it records the expected login
+and keeps it separate from other Azure CLI use.
+
+Guided install and repair verify the database settings they will leave on disk. Unset conflicting
+shell overrides before running them. `doctor` checks the effective configuration in its current shell.
+When using `AGENT_RELAY_ENV_FILE`, give the guided commands a fully qualified path.
+The relay expects normal PostgreSQL result decoding; a `PGBINARY` entry in the plugin's `.env`
+is not supported.
 
 ```ini
 AGENT_RELAY_PG_HOST="pg-agent-relay-<unique>.postgres.database.azure.com"
@@ -48,28 +77,56 @@ AGENT_RELAY_PG_DB="agentrelay"
 # AGENT_RELAY_AZURE_TENANT="<tenant-id>"   # if your account spans tenants / the DB tenant needs MFA
 ```
 
-Then `az login` as that database admin — the plugin mints a short-lived **Microsoft Entra** token
-locally at runtime (tokens are never written to config/logs or copied between machines):
-
-```bash
-az login        # sign in as AGENT_RELAY_PG_USER
-```
-
-The default authorization provider uses this existing Azure CLI login only; it does not
+The authorization provider uses the configured Azure CLI login only; it does not
 fall back to PowerShell, managed identity, or environment credentials. On Windows, the
 standard MSI Azure CLI Python program runs directly, without an intermediate command
 shell, so a timed-out request cannot leave its Python program running.
 
-Authorization has its own 180-second limit and completes before the 30-second database
-connection timer starts — both at startup and when a recycled pool needs a fresh
-connection. Azure CLI telemetry upload subprocesses are always disabled in the
+Authorization has its own limit (180 seconds for legacy profiles, 300 seconds on Windows for
+the guided setup) and normally runs before the 30-second database connection timer starts.
+On Windows, guided setup and repair protect the saved encrypted cache: Azure CLI refreshes a
+private working copy and Relay publishes that copy only after a successful authorization.
+A killed process cannot truncate the saved cache. Azure CLI telemetry upload subprocesses are always disabled in the
 authorization child environment (`AZURE_CORE_COLLECT_TELEMETRY=false`), and
 connection lifetimes are jittered across 40–50 minutes so concurrent sessions do not
-renew in lockstep. Concurrent authorization requests share one running program.
-Tokens are reused in memory until five minutes before their reported expiry; they are
-never saved to disk. Timeouts and sign-in-required errors fail fast without startup
-retries. Database polling failures are reported and retried with increasing delays, up
-to one minute.
+renew in lockstep. Concurrent requests in one session share a single authorization.
+Each session reuses its own in-memory token until five minutes before the reported expiry.
+Azure CLI manages its own sign-in cache. A failed sign-in or a timed-out CLI process is
+not immediately retried at startup.
+
+### Multiple sessions on one machine
+
+Live participating extensions using the same managed Azure profile, account, tenant, scope
+and Relay data directory allow **one authorization helper at a time**. A successful cold start still
+requires one helper per session: no token is handed from one session to another. Start or
+reload sessions one at a time on a slow machine. At startup a waiting request has up to one
+authorization timeout to obtain the turn, separate from the CLI's own deadline. Queue contention counts
+against the existing bounded startup attempts; if startup ultimately fails, reload after
+the other sessions connect. During renewal a busy lock instead defers the request
+immediately: another poll can reuse a returning connection. If a tool request really
+needs a new connection, retry it after the active authorization finishes.
+
+After a failed acquisition the group pauses new launches for 30, 60, 120, 240, then at most
+300 seconds. A successful acquisition clears the pause. Session-specific launch failures
+(for example a missing executable) do not delay other sessions. The normal database retry
+delay still caps at one minute. When authorization is deferred and there is a pooled
+connection, the next poll is scheduled within 20 seconds to catch a returning healthy
+connection before its 30-second idle timeout. If the pool was empty when a longer retry
+was scheduled, a newly released idle connection brings that receive check forward.
+This replaces the pending retry without shortening the launch pause.
+Ordinary renewals need no user action. A confirmed account or sign-in failure produces one actionable warning
+on renewal per affected session; run the installed repair command and reload affected sessions.
+Previously running versions do not participate until reloaded.
+
+Coordination uses Node's built-in `node:sqlite` (use Node 22.13+ or a runtime with that
+module enabled). A local file under `authorization` in Relay's data directory records only
+a failure count, retry time and an optional known error category, not tokens, account names
+or server output. No background service, periodic refresh or sign-in is added. If the state
+directory is inaccessible the plugin reports an error instead of starting uncoordinated
+helpers. Password mode, unmanaged Azure profiles, and explicit setup/doctor checks do not
+use this runtime coordination. Cancellation stops the owned helper before releasing the
+lock. A forced host exit releases the lock but cannot guarantee Windows also stopped
+the child process; it may briefly overlap a new launch. This is not a process supervisor.
 
 The relay log records authorization starts, program process IDs, elapsed times, shared
 requests, cache hits, connection timing, and polling recovery. It never records token
@@ -104,12 +161,7 @@ It prints the `AGENT_RELAY_PG_HOST` / `_USER` / `_DB` values to put in the `.env
 
 ### Verify + start
 
-Optionally verify the connection **from a clone** (after creating a `.env` there and running
-`npm install` for the `pg` dependency):
-
-```bash
-node scripts/preflight-cross-machine.mjs        # exits 0 on a real connect, else a classified error
-```
+Run `doctor` on the installed plugin as described above.
 
 Then start Copilot with extensions enabled:
 
@@ -130,8 +182,8 @@ the wake header + roster). The transport uses `pg`; default authorization uses A
 without importing the Azure identity SDK. **Core is not a dependency**; the installer git-clones it.
 
 The installer copies a strict **runtime allowlist** into the plugin folder — `package.json`, `index.mjs`,
-`env-file.mjs`, `transport/`, `credentials/`, and the installed `node_modules/` — and nothing else (no
-`tests/` or `scripts/`). The set comes from this package's `files` list, which core reads when you run
+its connection and setup helpers, `transport/`, `credentials/`, and the installed `node_modules/`.
+It does not ship tests or provisioning scripts. The set comes from this package's `files` list, which core reads when you run
 `agent-relay --add-plugin`.
 
 ## Upgrading
@@ -247,13 +299,13 @@ no always-on cleanup job is needed.
 
 ## Upgrade / uninstall
 
-These use **agent-relay core**'s plugin commands (this plugin has no scripts of its own):
+Upgrades can use the guided installer; removal uses the core installer:
 
 - **Upgrade:** re-run the add command — it re-clones and reinstalls the plugin (your `.env` in the
   plugin folder is preserved across the upgrade):
 
   ```bash
-  npx --yes github:joniba/agent-relay --add-plugin github:joniba/agent-relay-pg-plugin
+  npx --yes github:joniba/agent-relay-pg-plugin#main install
   ```
 
 - **Remove just this plugin** (core stays, reverts to the local SQLite default):
@@ -298,6 +350,8 @@ messaging *without* deleting the database, just uninstall the plugin — see abo
 | `AGENT_RELAY_PG_SSL` | `false` to disable TLS (local Docker); TLS on by default (Azure). |
 | `AGENT_RELAY_PG_PASSWORD` | Use password auth instead of Entra (local / CI). |
 | `AGENT_RELAY_AZURE_TENANT` | Target tenant id for `az login` / token (multi-tenant or MFA). |
+| `AGENT_RELAY_AZURE_ACCOUNT` | Expected Azure sign-in email, saved by guided setup or repair. It is not the PostgreSQL role. |
+| `AGENT_RELAY_AZURE_MANAGED_PROFILE` | The profile path recorded by setup and repair. Leave this value unchanged when overriding `AZURE_CONFIG_DIR` for an ordinary Azure CLI profile. |
 | `AZURE_CONFIG_DIR` | Isolate the `az` profile used for the token. |
 | `AGENT_RELAY_HOST` | Override this session's machine label (default: hostname). |
 | `AGENT_RELAY_ENV_FILE` | Path to a `.env` the plugin reads its settings from at runtime (overrides the default `<plugin-dir>/.env`). |
