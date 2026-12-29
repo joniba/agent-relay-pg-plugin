@@ -909,7 +909,10 @@ export function createPostgresTransport({
         ];
         client = await poolConnect();
       } catch (error) {
-        throw Object.assign(new Error(error?.message ?? "Message preparation failed", { cause: error }), {
+        let reason;
+        try { reason = error?.message; } catch { /* a serializer may throw an arbitrary object */ }
+        const message = typeof reason === "string" && reason ? reason : "Message preparation failed";
+        throw Object.assign(new Error(message, { cause: error }), {
           deliveryUncertain: false,
         });
       }

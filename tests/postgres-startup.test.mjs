@@ -310,6 +310,9 @@ test("send failures before and after submission are distinguishable and never re
     await transport.init({ self: { id: "s", name: "s" }, credentials: { get: async () => "fixture" } });
     const message = { id: "m", from: "s", to: "peer", body: "fixture" };
     await assert.rejects(transport.send(message), { deliveryUncertain: false, message: "lookup failed" });
+    const unsafe = { get message() { throw new Error("getter failed"); } };
+    await assert.rejects(transport.send({ ...message, meta: { toJSON() { throw unsafe; } } }),
+      { deliveryUncertain: false, message: "Message preparation failed" });
     assert.equal(inserts, 0);
     await assert.rejects(transport.send(message), error => error.deliveryUncertain !== false && error.message === "connection lost");
     assert.equal(inserts, 1);
