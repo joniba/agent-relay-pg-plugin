@@ -117,8 +117,8 @@ and Relay data directory allow **one authorization helper at a time**. A success
 requires one helper per session: no token is handed from one session to another. Start or
 reload sessions one at a time on a slow machine. At startup a waiting request has up to one
 authorization timeout to obtain the turn, separate from the CLI's own deadline. Queue contention counts
-against the existing bounded startup attempts; if startup ultimately fails, reload after
-the other sessions connect. During renewal a busy lock instead defers the request
+against the existing bounded startup attempts. After other sessions connect, use the
+retry hint above, or reload on older cores. During renewal a busy lock defers the request
 immediately: another poll can reuse a returning connection. If a tool request really
 needs a new connection, retry it after the active authorization finishes.
 
@@ -305,10 +305,11 @@ the local mesh (that would split your machines onto separate stores without tell
   **deterministic** ones (missing sign-in / `az login` required, wrong tenant/account such as
   `AADSTS50020`, authorization timeout, or an unsupported newer schema) **fail fast**. Either way,
   if startup can't complete, the session runs **inactive**.
-- Fix the cause — network, Azure login/tenant, or schema compatibility — and **restart**. Or remove the
-  plugin folder and restart to return to the local SQLite default.
+- For a transient failure follow the on-demand retry hint. For a sign-in or configuration
+  failure, repair the cause and reload. Older cores need a reload after any startup failure.
 - A transient **mid-session** blip is ridden out by the receive poll loop (it resumes on the next poll,
-  no fallback); a `send_message` / `list_relay_agents` issued during the blip may just need retrying.
+  no fallback). Retry a roster lookup after connectivity returns. If a send reports uncertain
+  delivery, check with the recipient before resending; the insert may have committed.
 
 A session-owned, advisory-lock-guarded sweep prunes old messages (> 24 h) and long-gone peers (> 7 d), so
 no always-on cleanup job is needed.

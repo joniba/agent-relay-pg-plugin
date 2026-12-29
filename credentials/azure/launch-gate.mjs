@@ -67,7 +67,8 @@ export function createLaunchGate({ dataDir, profile, account, tenantId, scope, t
     let sourceFailure;
     const checkDeadline = () => {
       if (performance.now() >= until) {
-        throw deferred("Timed out waiting for relay authorization. Retry after the other sessions connect.", 6000);
+        throw Object.assign(deferred("Timed out waiting for relay authorization. Retry after the other sessions connect.", 6000),
+          { recoveryKind: "authorization-wait" });
       }
     };
     try {

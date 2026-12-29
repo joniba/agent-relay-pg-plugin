@@ -50,7 +50,7 @@ test("timeout stops the exact program and prevents another request until it exit
   const pending = h.source.getToken("https://example.invalid/.default");
   const rejected = assert.rejects(
     pending,
-    { code: "AGENT_RELAY_AUTH_TIMEOUT", retryable: false, retryOnDemand: true, authorizationTimedOut: true },
+    { code: "AGENT_RELAY_AUTH_TIMEOUT", retryable: false, retryOnDemand: true, recoveryKind: "authorization-timeout" },
   );
   await h.killed;
   assert.deepEqual(h.kills, ["SIGTERM"]);

@@ -130,7 +130,7 @@ test("recovery defers on either busy advisory lock without registering or replac
       await assert.rejects(async () => {
         await f.init();
         await f.transport.register(f.self);
-      }, { retryOnDemand: true, message: /holds the lock/ });
+      }, { retryOnDemand: true, message: /holds the lock/, recoveryKind: "service-busy", retryAfterMs: 2000 });
       assert.equal(f.queries.at(-1), "ROLLBACK");
       assert.ok(!f.queries.some(q => q.includes("INSERT INTO agents")));
       assert.equal(f.checkouts(), 1);
@@ -158,6 +158,45 @@ test("a driver connection deadline without a code is eligible for later recovery
   } finally { await f.transport.stop(); }
 });
 
+test("checked-out connection loss is contained and retryable during migration and registration", async () => {
+  for (const recovery of [false, true]) {
+    for (const stage of ["migration", "registration"]) {
+      const client = new EventEmitter();
+      const releases = [];
+      let transaction = 0;
+      client.release = discard => releases.push(Boolean(discard));
+      client.query = async statement => {
+        const sql = statement.text ?? statement;
+        if (sql === "BEGIN" && ++transaction === (stage === "migration" ? 1 : 2)) {
+          assert.ok(client.listenerCount("error") > 0);
+          const failure = new Error("Connection terminated unexpectedly");
+          client.emit("error", failure);
+          throw failure;
+        }
+        return { rows: sql.includes("pg_try_advisory") ? [{ acquired: true }] : [{ key: "schema_version", value: "2" }] };
+      };
+      class Pool {
+        on() {}
+        async connect() { return client; }
+        async end() {}
+      }
+      const transport = createPostgresTransport({
+        host: "test.invalid", user: "test", database: "test", connectMaxAttempts: 1, recovery,
+        loadPg: async () => ({ default: { Pool } }),
+      });
+      const self = { id: "s", name: "s" };
+      try {
+        await assert.rejects(async () => {
+          await transport.init({ self, credentials: { get: async () => "fixture" } });
+          await transport.register(self);
+        }, { retryOnDemand: true, recoveryKind: "network" });
+        assert.equal(releases.at(-1), true);
+        assert.equal(client.listenerCount("error"), 0);
+      } finally { await transport.stop(); }
+    }
+  }
+});
+
 test("send failures before and after submission are distinguishable and never replayed", async () => {
   let lookups = 0;
   let inserts = 0;
@@ -172,6 +211,7 @@ test("send failures before and after submission are distinguishable and never re
         async query(sql) {
           if (sql.includes("INSERT INTO messages")) {
             inserts++;
+            if (inserts === 2) throw Object.assign(new Error("not permitted"), { severity: "ERROR", code: "42501" });
             throw new Error("connection lost");
           }
           return { rows: [{ key: "schema_version", value: "2" }] };
@@ -191,6 +231,10 @@ test("send failures before and after submission are distinguishable and never re
     assert.equal(inserts, 0);
     await assert.rejects(transport.send(message), error => error.deliveryUncertain !== false && error.message === "connection lost");
     assert.equal(inserts, 1);
+    const rejected = await transport.send({ ...message, id: "other" });
+    assert.equal(rejected.accepted, false);
+    assert.match(rejected.error, /42501/);
+    assert.equal(inserts, 2);
   } finally { await transport.stop(); }
 });
 

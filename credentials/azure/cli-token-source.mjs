@@ -129,7 +129,7 @@ function commandFailure(stderr, code) {
   const networkFailure = !aad && /\b(?:NameResolutionError|ConnectTimeoutError|ReadTimeoutError|Temporary failure in name resolution|getaddrinfo failed)\b/i.test(stderr);
   const props = wrongAccount ? { code: WRONG_ACCOUNT, retryable: false } :
     login ? { code: SIGN_IN_REQUIRED, retryable: false } :
-    networkFailure ? { retryOnDemand: true } : undefined;
+    networkFailure ? { retryOnDemand: true, recoveryKind: "network" } : undefined;
   return safeError(
     `Azure authorization failed (exit ${code ?? "unknown"}${aad ? `, ${aad}` : ""}` +
     `${wrongAccount ? ", wrong Azure account or tenant" : login ? ", 'az login' required" : ""})` +
@@ -265,7 +265,7 @@ export function createAzureCliTokenSource({
                 code: "AGENT_RELAY_AUTH_TIMEOUT",
                 retryable: false,
                 retryOnDemand: true,
-                authorizationTimedOut: true,
+                recoveryKind: "authorization-timeout",
               }));
             } else if (cancelled || closed) {
               finish(safeError("Azure authorization was cancelled; its process has stopped"));

@@ -16,6 +16,53 @@ const connectionFailures = new Set([
   "timeout expired",
 ]);
 
+function startupFailure(error) {
+  if (!(error instanceof Error) || error.retryable === false || error.retryOnDemand !== undefined) return error;
+  let recoveryKind;
+  if (!error.code && connectionFailures.has(error.message)) {
+    recoveryKind = error.message === "Connection terminated unexpectedly" ? "network" : "connection-timeout";
+  } else if (["57P01", "57P02", "57P03", "53300"].includes(error.code)) {
+    recoveryKind = "service-busy";
+  } else {
+    return error;
+  }
+  return Object.assign(new Error(error.message, { cause: error }), {
+    code: error.code, retryOnDemand: true, recoveryKind,
+  });
+}
+
+// pg-pool removes its idle error listener on checkout. A socket failure can
+// both reject a query and emit "error" before the caller gets to release it.
+function checkedOutClient(raw, timeoutMs, abort) {
+  let failure;
+  const failed = error => { failure ??= error; };
+  raw.on?.("error", failed);
+  return {
+    raw,
+    async query(text, values) {
+      if (failure) throw failure;
+      if (!timeoutMs) return raw.query(text, values);
+      try {
+        return await raw.query({ text, values, query_timeout: timeoutMs });
+      } catch (error) {
+        if (error?.message === "Query read timeout") {
+          // A read timeout alone does not cancel the statement on the server.
+          failure = Object.assign(new Error("Database recovery query timed out."), {
+            retryOnDemand: true, recoveryKind: "query-timeout",
+          });
+          abort(raw);
+          throw failure;
+        }
+        throw error;
+      }
+    },
+    release(discard) {
+      raw.off?.("error", failed);
+      raw.release(discard || Boolean(failure) || undefined);
+    },
+  };
+}
+
 async function acquireStartupLock(client, key, recovery) {
   if (!recovery) {
     await client.query("SELECT pg_advisory_xact_lock($1)", [key]);
@@ -24,7 +71,7 @@ async function acquireStartupLock(client, key, recovery) {
   const result = await client.query("SELECT pg_try_advisory_xact_lock($1) AS acquired", [key]);
   if (result.rows[0]?.acquired !== true) {
     throw Object.assign(new Error("Another database startup holds the lock. Retry when it finishes."), {
-      retryOnDemand: true,
+      retryOnDemand: true, recoveryKind: "service-busy", retryAfterMs: 2000,
     });
   }
 }
@@ -258,33 +305,6 @@ export function createPostgresTransport({
     for (const client of targets) abortClient(client);
   }
 
-  // Scope the driver's per-query timeout to recovery, never to later pool users.
-  function recoveryCheckout(client) {
-    let failure;
-    const failed = error => { failure ??= error; };
-    client.on?.("error", failed);
-    return {
-      async query(text, values) {
-        if (failure) throw failure;
-        try {
-          return await client.query({ text, values, query_timeout: connectionTimeoutMillis || 30_000 });
-        } catch (error) {
-          if (error.message === "Query read timeout") {
-            // A read timeout alone does not cancel the statement on the server.
-            failure = Object.assign(new Error("Database recovery query timed out."), { retryOnDemand: true });
-            abortClient(client);
-            throw failure;
-          }
-          throw error;
-        }
-      },
-      release(discard) {
-        client.off?.("error", failed);
-        client.release(discard || Boolean(failure) || undefined);
-      },
-    };
-  }
-
   function abortConnectingClients() {
     for (const client of activeClients) {
       if (client?._connecting) abortClient(client);
@@ -456,7 +476,7 @@ export function createPostgresTransport({
   }
 
   const poolQuery = (sql, params) => withPoolCredentials(() => pool.query(sql, params));
-  const poolConnect = () => withPoolCredentials(() => pool.connect());
+  const poolConnect = async () => checkedOutClient(await withPoolCredentials(() => pool.connect()));
 
   // ── alias collision resolution (advisory-locked, cross-machine atomic) ──────
   async function register(identity) {
@@ -465,7 +485,7 @@ export function createPostgresTransport({
     const candidates =
       Array.isArray(identity.candidates) && identity.candidates.length ? identity.candidates : null;
     const recovering = registrationClient !== null;
-    const client = registrationClient ?? await poolConnect();
+    const client = registrationClient ?? await poolConnect().catch(error => { throw startupFailure(error); });
     registrationClient = null;
     let inTransaction = false;
     let committed = false;
@@ -515,7 +535,7 @@ export function createPostgresTransport({
     } catch (err) {
       failed = true;
       if (inTransaction && !committed) await client.query("ROLLBACK").catch(() => {});
-      throw err;
+      throw startupFailure(err);
     } finally {
       client.release(failed || undefined);
     }
@@ -684,7 +704,7 @@ export function createPostgresTransport({
           const connectionStarted = Date.now();
           migrating = true;
           try {
-            const retained = recovery ? recoveryCheckout(await pool.connect()) : null;
+            const retained = recovery ? checkedOutClient(await pool.connect(), connectionTimeoutMillis || 30_000, abortClient) : null;
             await migrate(pool, log, {
               retained,
               onClient: (client) => { migrateClient = client; },
@@ -712,10 +732,6 @@ export function createPostgresTransport({
           // provider-specific error codes or message text.
           const deterministic = err instanceof SchemaTooNewError ||
             err?.retryable === false || stopped;
-          if (!deterministic && err instanceof Error && !err.code && err.retryOnDemand === undefined &&
-              connectionFailures.has(err.message)) {
-            err.retryOnDemand = true;
-          }
           const isFinal = attempt === attempts;
           if (err?.authorizationDeferred === true) {
             // Core reports the final failure to the user. Waiting for another
@@ -730,7 +746,7 @@ export function createPostgresTransport({
                 { level: "error" },
               );
             }
-            throw err;
+            throw deterministic ? err : startupFailure(err);
           } else {
             startupDeferred = false;
             log(
@@ -882,8 +898,6 @@ export function createPostgresTransport({
 
       // After submission a disconnect can hide a committed INSERT.
       let failed = false;
-      const onError = () => { failed = true; };
-      client.on?.("error", onError);
       try {
         await client.query(
           `INSERT INTO messages (id, from_name, to_target, recipient_id, body, ts, in_reply_to, meta, status)
@@ -893,9 +907,12 @@ export function createPostgresTransport({
         return { accepted: true, id: message.id };
       } catch (error) {
         failed = true;
+        // Explicit server rejections of the statement, not a lost acknowledgement.
+        if (error?.severity === "ERROR" && /^(22|23|42)[0-9A-Z]{3}$/.test(error.code)) {
+          return { accepted: false, error: `Database rejected the message (${databaseFailureReason(error)})` };
+        }
         throw error;
       } finally {
-        client.off?.("error", onError);
         client.release(failed || undefined);
       }
     },
@@ -1137,8 +1154,8 @@ export const MIN_READER_SCHEMA = 1;
  * @param {Logger} log
  */
 export async function migrate(pool, log = () => {}, { onClient, isStopped, retained } = {}) {
-  const client = retained ?? await pool.connect();
-  onClient?.(client);
+  const client = retained ?? checkedOutClient(await pool.connect());
+  onClient?.(client.raw);
   let inTransaction = false;
   let failed = false;
   try {
