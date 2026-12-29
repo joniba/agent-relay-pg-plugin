@@ -94,6 +94,22 @@ Each session reuses its own in-memory token until five minutes before the report
 Azure CLI manages its own sign-in cache. A failed sign-in or a timed-out CLI process is
 not immediately retried at startup.
 
+### Retrying a failed startup
+
+On a Relay core with on-demand recovery, follow the retry hint after a temporary
+network failure or a stopped authorization helper. Use `list_relay_agents` once.
+This starts one connection attempt, not a repeating job. If a different session
+owns authorization or a cooldown is active, the attempt defers instead of waiting
+in the startup queue. An admitted helper still has its normal deadline. Recovery
+keeps one database connection through migration and registration. It tries both
+required locks without waiting and stops if either is busy. Each recovery query
+has its own timeout (30 seconds by default), not a total startup deadline.
+A query timeout discards the connection. Normal startup and later polls retain
+their existing behavior. Wait for connection confirmation before using Relay again.
+A rejected sign-in still needs
+`repair`; retrying does not open an interactive login. Older cores require an
+extension reload after a failed startup.
+
 ### Multiple sessions on one machine
 
 Live participating extensions using the same managed Azure profile, account, tenant, scope
@@ -101,8 +117,8 @@ and Relay data directory allow **one authorization helper at a time**. A success
 requires one helper per session: no token is handed from one session to another. Start or
 reload sessions one at a time on a slow machine. At startup a waiting request has up to one
 authorization timeout to obtain the turn, separate from the CLI's own deadline. Queue contention counts
-against the existing bounded startup attempts; if startup ultimately fails, reload after
-the other sessions connect. During renewal a busy lock instead defers the request
+against the existing bounded startup attempts. After other sessions connect, use the
+retry hint above, or reload on older cores. During renewal a busy lock defers the request
 immediately: another poll can reuse a returning connection. If a tool request really
 needs a new connection, retry it after the active authorization finishes.
 
@@ -289,10 +305,20 @@ the local mesh (that would split your machines onto separate stores without tell
   **deterministic** ones (missing sign-in / `az login` required, wrong tenant/account such as
   `AADSTS50020`, authorization timeout, or an unsupported newer schema) **fail fast**. Either way,
   if startup can't complete, the session runs **inactive**.
-- Fix the cause — network, Azure login/tenant, or schema compatibility — and **restart**. Or remove the
-  plugin folder and restart to return to the local SQLite default.
+- For a transient failure follow the on-demand retry hint. For a sign-in or configuration
+  failure, repair the cause and reload. Older cores need a reload after any startup failure.
 - A transient **mid-session** blip is ridden out by the receive poll loop (it resumes on the next poll,
-  no fallback); a `send_message` / `list_relay_agents` issued during the blip may just need retrying.
+  no fallback). Retry a roster lookup after connectivity returns. If a send reports uncertain
+  delivery, check with the recipient before resending; the insert may have committed.
+  Explicit statement rejection detection uses the bundled JavaScript `pg` driver.
+  With an optional native driver, unrecognized errors are conservatively reported
+  as uncertain rather than treated as proof the message was not sent.
+  PostgreSQL uses the same code (`57014`) for cancellation and statement timeout.
+  For explicit startup recovery the plugin looks for the English phrase
+  `statement timeout` (case-insensitive). This can miss translated messages or
+  misinterpret nonstandard wording. A server rejection of a message insert with
+  that code is definite regardless of wording. Ordinary startup's bounded retry
+  policy is unchanged. Both core and plugin must support explicit recovery.
 
 A session-owned, advisory-lock-guarded sweep prunes old messages (> 24 h) and long-gone peers (> 7 d), so
 no always-on cleanup job is needed.

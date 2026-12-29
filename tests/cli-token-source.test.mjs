@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createAzureCliTokenSource, resolveAzureCli } from "../credentials/azure/cli-token-source.mjs";
+import { createAzureCliTokenSource, resolveAzureCli, WRONG_ACCOUNT } from "../credentials/azure/cli-token-source.mjs";
 import { CACHE_FILE } from "../credentials/azure/windows-cache.mjs";
 import { CACHE_ERROR, isManagedAzureProfile, MANAGED_PROFILE, managedAzureProfileRoot, markManagedAzureProfile } from "../credentials/azure/profile.mjs";
 
@@ -50,7 +50,7 @@ test("timeout stops the exact program and prevents another request until it exit
   const pending = h.source.getToken("https://example.invalid/.default");
   const rejected = assert.rejects(
     pending,
-    error => error.code === "AGENT_RELAY_AUTH_TIMEOUT" && error.retryable === false,
+    { code: "AGENT_RELAY_AUTH_TIMEOUT", retryable: false, retryOnDemand: true, recoveryKind: "authorization-timeout" },
   );
   await h.killed;
   assert.deepEqual(h.kills, ["SIGTERM"]);
@@ -58,6 +58,115 @@ test("timeout stops the exact program and prevents another request until it exit
   assert.equal(h.launches.length, 1);
   h.child.emit("close", null);
   await rejected;
+});
+
+test("a failed exit before delayed pipe closure preserves terminal sign-in guidance", async () => {
+  const h = harness({ timeoutMs: 25 });
+  h.child.stdout.destroy = () => {};
+  h.child.stderr.destroy = () => h.child.emit("close", 1);
+  const pending = h.source.getToken("https://example.invalid/.default");
+  h.child.stderr.emit("data", "AADSTS50076: az login required");
+  h.child.emit("exit", 1, null);
+  await assert.rejects(pending, error =>
+    error.retryable === false && !error.retryOnDemand && /repair/.test(error.message));
+  assert.deepEqual(h.kills, []);
+});
+
+test("terminal sign-in evidence survives a stalled helper without early ownership release", async () => {
+  const h = harness({ timeoutMs: 15 });
+  const pending = h.source.getToken("https://example.invalid/.default");
+  h.child.stderr.emit("data", "AADSTS50020");
+  await h.killed;
+  await assert.rejects(h.source.getToken("https://example.invalid/.default"), /already running/);
+  h.child.emit("close", null);
+  await assert.rejects(pending, error => !error.retryOnDemand && /repair/.test(error.message));
+});
+
+test("repair evidence survives stderr rollover and a deadline between diagnostic chunks", async () => {
+  for (const split of [true, false]) {
+    const h = harness({ timeoutMs: 10 });
+    const pending = h.source.getToken("https://example.invalid/.default");
+    h.child.stderr.emit("data", split ? "AADSTS50" : "AADSTS50020 " + "x".repeat(70_000));
+    await h.killed;
+    if (split) h.child.stderr.emit("data", "020");
+    h.child.emit("close", null);
+    await assert.rejects(pending, error => !error.retryOnDemand && /repair/.test(error.message));
+  }
+});
+
+test("repair priority is independent of chunk boundaries, rollover and final close", async () => {
+  for (const [last, expected] of [["AADSTS50020", WRONG_ACCOUNT], ["PersistenceDecryptionError", CACHE_ERROR]]) {
+    const prefix = `az login required AADSTS50076 ${"x".repeat(66_000)} `;
+    const outputs = [];
+    for (const chunks of [[prefix + last], [prefix, last], [prefix, last.slice(0, 5), last.slice(5)]]) {
+      const h = harness();
+      const pending = h.source.getToken("https://example.invalid/.default");
+      for (const chunk of chunks) h.child.stderr.emit("data", chunk);
+      h.child.emit("close", 1);
+      await assert.rejects(pending, error => {
+        outputs.push(error.message);
+        return error.code === expected && error.retryable === false && !error.retryOnDemand;
+      });
+    }
+    assert.equal(new Set(outputs).size, 1);
+  }
+});
+
+test("an unknown long authorization code is not mistaken for a network deadline", async () => {
+  const h = harness();
+  const pending = h.source.getToken("https://example.invalid/.default");
+  h.child.stderr.emit("data", "AADSTS1234567890123 ReadTimeoutError");
+  h.child.emit("close", 1);
+  await assert.rejects(pending, error => !error.retryOnDemand && !error.message.includes("1234567890123"));
+});
+
+test("partial diagnostic codes cannot become terminal at an artificial boundary", async () => {
+  const h = harness({ timeoutMs: 10 });
+  const pending = h.source.getToken("https://example.invalid/.default");
+  h.child.stderr.emit("data", "AADSTS50020");
+  h.child.stderr.emit("data", "1 " + "x".repeat(70_000));
+  await h.killed;
+  h.child.emit("close", null);
+  await assert.rejects(pending, { code: "AGENT_RELAY_AUTH_TIMEOUT", retryOnDemand: true });
+});
+
+test("a termination error does not hide terminal evidence after another diagnostic", async () => {
+  const h = harness({ timeoutMs: 10 });
+  const pending = h.source.getToken("https://example.invalid/.default");
+  h.child.stderr.emit("data", "AADSTS12345 AADSTS50020 " + "x".repeat(70_000));
+  await h.killed;
+  h.child.emit("error", new Error("termination failed"));
+  h.child.emit("close", null);
+  await assert.rejects(pending, error => !error.retryOnDemand && /AADSTS50020.*repair/.test(error.message));
+});
+
+test("closing a provider during timeout cleanup cannot request another launch", async () => {
+  const h = harness({ timeoutMs: 10 });
+  const pending = h.source.getToken("https://example.invalid/.default");
+  await h.killed;
+  const closing = h.source.close();
+  h.child.emit("close", null);
+  await assert.rejects(pending, error => !error.retryOnDemand && /cancelled/.test(error.message));
+  await closing;
+});
+
+test("cancellation wins even when the program exits after the original deadline", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const h = harness({ timeoutMs: 15 });
+  const pending = h.source.getToken("https://example.invalid/.default");
+  const closing = h.source.close();
+  t.mock.timers.tick(30);
+  h.child.emit("close", null);
+  await assert.rejects(pending, error => !error.retryOnDemand && /cancelled/.test(error.message));
+  await closing;
+});
+
+test("CLI request deadlines are distinct from generic network failures", async () => {
+  const h = harness();
+  const pending = h.source.getToken("https://example.invalid/.default");
+  h.child.stderr.emit("data", "ConnectTimeoutError");
+  h.child.emit("close", 1);
+  await assert.rejects(pending, { retryOnDemand: true, recoveryKind: "authorization-timeout" });
 });
 
 test("closing during acquisition stops the program and reports cancellation", async () => {
@@ -97,6 +206,22 @@ test("invalid output and authorization errors never expose returned token or ide
     h.child.emit("close", code);
     await rejected;
     assert.ok(h.lines.every(line => !/private-test-token|private-user/.test(line)));
+  }
+});
+
+test("network errors allow explicit recovery without exposing stderr or overriding sign-in failures", async () => {
+  for (const login of [false, true]) {
+    const h = harness();
+    const pending = h.source.getToken("https://example.invalid/.default");
+    const rejected = assert.rejects(pending, error => {
+      assert.doesNotMatch(error.message, /fixture-host/);
+      assert.equal(error.retryOnDemand, login ? undefined : true);
+      if (login) assert.match(error.message, /repair/);
+      return true;
+    });
+    h.child.stderr.emit("data", `NameResolutionError fixture-host ${login ? "az login" : ""}`);
+    h.child.emit("close", 1);
+    await rejected;
   }
 });
 

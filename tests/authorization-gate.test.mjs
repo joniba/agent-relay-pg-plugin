@@ -24,7 +24,7 @@ function provider(t, options, getToken) {
 }
 
 const timeout = () => Object.assign(new Error("Azure authorization exceeded the deadline"), {
-  retryable: false, code: "AGENT_RELAY_AUTH_TIMEOUT",
+  retryable: false, retryOnDemand: true, code: "AGENT_RELAY_AUTH_TIMEOUT",
 });
 
 test("same-profile sessions serialize launches; each gets its own result and a local cache hit", async t => {
@@ -155,8 +155,16 @@ test("one timeout suppresses retries from tools and peers, then a successful ros
   assert.equal(await peers[1].get(), "fixture");
   assert.equal(launches, 9);
   failing = true;
-  await assert.rejects(peers[0].get(), { code: "AGENT_RELAY_AUTH_TIMEOUT" });
+  await assert.rejects(peers[0].get(), { code: "AGENT_RELAY_AUTH_TIMEOUT", retryAfterMs: 30_000 });
   await assert.rejects(peers[0].get(), { retryAfterMs: 30_000 });
+});
+
+test("frozen provider failures keep their explicit retry policy and cause during cooldown", async t => {
+  const error = Object.freeze(Object.assign(timeout(), { recoveryKind: "authorization-timeout" }));
+  const p = provider(t, fixture(t), async () => { throw error; });
+  await assert.rejects(p.get(), failure =>
+    failure.cause === error && failure.code === error.code && failure.retryable === false &&
+    failure.retryOnDemand === true && failure.recoveryKind === error.recoveryKind && failure.retryAfterMs === 30_000);
 });
 
 test("a managed renewal needing repair is announced once, without another helper per peer", async t => {
@@ -190,6 +198,8 @@ test("a busy helper defers a renewal without waiting for the owner to finish", {
   const active = owner.get();
   await entered.promise;
   try {
+    const retry = provider(t, { ...options, recovery: true }, () => assert.fail("recovery bypassed the busy owner"));
+    await assert.rejects(retry.get(), { authorizationDeferred: true, retryAfterMs: 6000 });
     await assert.rejects(peer.get(), { code: "AGENT_RELAY_AUTH_DEFERRED" });
     assert.equal(launches, 1);
   } finally {
