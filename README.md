@@ -310,6 +310,9 @@ the local mesh (that would split your machines onto separate stores without tell
 - A transient **mid-session** blip is ridden out by the receive poll loop (it resumes on the next poll,
   no fallback). Retry a roster lookup after connectivity returns. If a send reports uncertain
   delivery, check with the recipient before resending; the insert may have committed.
+  Explicit statement rejection detection uses the bundled JavaScript `pg` driver.
+  With an optional native driver, unrecognized errors are conservatively reported
+  as uncertain rather than treated as proof the message was not sent.
 
 A session-owned, advisory-lock-guarded sweep prunes old messages (> 24 h) and long-gone peers (> 7 d), so
 no always-on cleanup job is needed.

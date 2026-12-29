@@ -16,6 +16,10 @@ const connectionFailures = new Set([
   "timeout expired",
 ]);
 
+function statementTimeout(error) {
+  return error.code === "57014" && /statement timeout/i.test(error.message);
+}
+
 function startupFailure(error) {
   if (!(error instanceof Error) || error.retryable === false || error.retryOnDemand !== undefined) return error;
   let recoveryKind;
@@ -25,7 +29,7 @@ function startupFailure(error) {
     recoveryKind = "network";
   } else if (["57P01", "57P02", "57P03", "53300", "55P03", "40P01", "40001"].includes(error.code)) {
     recoveryKind = "service-busy";
-  } else if (error.code === "57014" && /statement timeout/i.test(error.message)) {
+  } else if (["25P03", "25P04", "57P05"].includes(error.code) || statementTimeout(error)) {
     recoveryKind = "query-timeout";
   } else {
     return error;
@@ -913,6 +917,9 @@ export function createPostgresTransport({
       // After submission a disconnect can hide a committed INSERT.
       let failed = false;
       try {
+        if (clientFailures.has(client.raw)) {
+          return { accepted: false, error: "Connection failed before message submission" };
+        }
         await client.query(
           `INSERT INTO messages (id, from_name, to_target, recipient_id, body, ts, in_reply_to, meta, status)
            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending')`,
@@ -923,7 +930,7 @@ export function createPostgresTransport({
         failed = true;
         // Explicit server rejections of the statement, not a lost acknowledgement.
         if (pg.DatabaseError && error instanceof pg.DatabaseError &&
-            /^(?:(?:22|23|42)[0-9A-Z]{3}|40001|40P01|25006)$/.test(error.code)) {
+            (/^(?:(?:22|23|42)[0-9A-Z]{3}|40001|40P01|25006|55P03)$/.test(error.code) || statementTimeout(error))) {
           return { accepted: false, error: `Database rejected the message (${databaseFailureReason(error)})` };
         }
         throw error;
